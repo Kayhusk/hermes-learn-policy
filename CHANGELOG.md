@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.8.4
+
+- Updated the background-review read marker to its current Hermes module.
+- Added a compatibility check against deprecated Hermes import paths.
 - Added the MIT License, author information, contribution guidance, repository CI, and private security reporting.
 
 ## 0.8.3

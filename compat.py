@@ -10,7 +10,7 @@ try:
     from tools.skill_provenance import (
         get_current_write_origin as _get_current_write_origin,
     )
-    from tools.skill_manager_tool import (
+    from tools.skill_manager_guards import (
         mark_background_review_skill_read as _mark_background_review_skill_read,
     )
 except ImportError as exc:

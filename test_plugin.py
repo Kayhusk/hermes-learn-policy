@@ -30,9 +30,9 @@ def load_plugin():
 
 
 class PluginContractTest(unittest.TestCase):
-    def test_manifest_declares_v083_dynamic_hooks(self):
+    def test_manifest_declares_v084_dynamic_hooks(self):
         manifest = yaml.safe_load((ROOT / "plugin.yaml").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "0.8.3")
+        self.assertEqual(manifest["version"], "0.8.4")
         self.assertEqual(manifest["author"], "Edward Anthony Escudero Bowie")
         self.assertEqual(manifest["license"], "MIT")
         self.assertEqual(manifest.get("manifest_version", 1), 1)
@@ -333,7 +333,7 @@ class PluginContractTest(unittest.TestCase):
 
     def test_bridge_replays_receipt_into_native_background_context(self):
         plugin = load_plugin()
-        from tools.skill_manager_tool import (
+        from tools.skill_manager_guards import (
             _background_review_has_read,
             _reset_background_review_read_marks,
         )
@@ -375,10 +375,8 @@ class PluginContractTest(unittest.TestCase):
 
     def test_bridge_allows_real_native_background_patch_after_worker_mark_loss(self):
         plugin = load_plugin()
-        from tools.skill_manager_tool import (
-            _reset_background_review_read_marks,
-            skill_manage,
-        )
+        from tools.skill_manager_guards import _reset_background_review_read_marks
+        from tools.skill_manager_tool import skill_manage
         from tools.skill_provenance import (
             BACKGROUND_REVIEW,
             reset_current_write_origin,

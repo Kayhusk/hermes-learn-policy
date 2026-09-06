@@ -14,6 +14,7 @@ Hermes Learn Policy depends on version-specific Hermes contracts. Changes must k
 python3 -m unittest -v test_plugin.py
 python3 -m py_compile __init__.py compat.py gate.py test_plugin.py
 hermes plugins doctor . --ci
+hermes plugins compat .
 git diff --check
 ```
 

@@ -42,7 +42,7 @@ See the [technical architecture](docs/architecture.md) for the runtime flow, ret
 
 ## Install from source
 
-Version `0.8.3` has been tested with Hermes Agent `0.20.4` and `0.20.5`. Install a reviewed commit rather than the moving `main` branch:
+Version `0.8.4` has been tested with Hermes Agent `0.21.0`. Install a reviewed commit rather than the moving `main` branch:
 
 ```bash
 hermes plugins install Kayhusk/hermes-learn-policy \
@@ -65,7 +65,7 @@ hermes plugins list
 hermes plugins doctor hermes-learn-policy --ci
 ```
 
-Plugin Doctor should report version `0.8.3`, no tools, and the three hooks listed above.
+Plugin Doctor should report version `0.8.4`, no tools, and the three hooks listed above.
 
 From a source checkout, run:
 
@@ -73,6 +73,7 @@ From a source checkout, run:
 python3 -m unittest -v test_plugin.py
 python3 -m py_compile __init__.py compat.py gate.py test_plugin.py
 hermes plugins doctor . --ci
+hermes plugins compat .
 git diff --check
 ```
 
