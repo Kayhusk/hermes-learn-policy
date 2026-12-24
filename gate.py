@@ -133,7 +133,9 @@ def pre_llm_call(platform="", session_id="", turn_id="", **_):
 
 
 def _digest(value):
-    return hashlib.sha256(str(value or "").encode()).hexdigest()
+    # Model output can hold half of a split character, which plain UTF-8 refuses.
+    text = str(value or "").encode("utf-8", "surrogatepass")
+    return hashlib.sha256(text).hexdigest()
 
 
 def _turn_key(session_id, turn_id):

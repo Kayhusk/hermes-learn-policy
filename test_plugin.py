@@ -659,6 +659,24 @@ class PluginContractTest(unittest.TestCase):
                 with sys.modules["hermes_learn_policy.gate"]._STATE_LOCK:
                     sys.modules["hermes_learn_policy.gate"]._RECOVERY.clear()
 
+    def test_broken_characters_do_not_stop_the_check_or_the_retry_limit(self):
+        plugin = load_plugin()
+        half_emoji = "demo-\ud83d"
+        for field in ("name", "file_path", "new_string"):
+            operation = dict(patch_operation("demo"), **{field: half_emoji})
+            for shape, args in (
+                ("flat", operation),
+                ("operations", {"operations": [operation]}),
+                ("json text", {"operations": json.dumps([operation])}),
+            ):
+                with self.subTest(field=field, shape=shape):
+                    ids = start_review(plugin, f"turn-broken-{field}-{shape}")
+                    self.assertIsNone(plugin.pre_tool_call("skill_manage", args, **ids))
+                    reject_skill_write(plugin, ids, args)
+                    blocked = plugin.pre_tool_call("skill_manage", args, **ids)
+                    self.assertIsNotNone(blocked)
+                    self.assertEqual(blocked["action"], "block")
+
     def test_review_retry_allowance_is_consumed_atomically(self):
         plugin = load_plugin()
         gate = sys.modules["hermes_learn_policy.gate"]
