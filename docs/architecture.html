@@ -96,7 +96,7 @@
 
     .write-path { grid-template-columns: repeat(6, 1fr); }
     .read-path { grid-template-columns: repeat(4, 1fr); }
-    .contracts { grid-template-columns: repeat(4, 1fr); gap: 14px; }
+    .contracts { grid-template-columns: repeat(3, 1fr); gap: 14px; }
 
     .cell {
       position: relative;
@@ -220,7 +220,7 @@
   <header>
     <p class="kicker">Runtime architecture | One Hermes profile</p>
     <h1>Hermes-native learning with policy checks</h1>
-    <p class="lede">The plugin supplies learning guidance and checks proposed tool calls. Hermes reads, validates, and writes every durable learning file.</p>
+    <p class="lede">The plugin supplies learning guidance and checks proposed tool calls. Hermes validates and saves every change made through its learning tools.</p>
   </header>
 
   <section class="diagram" aria-label="Hermes Learn Policy runtime flow">
@@ -235,7 +235,7 @@
         <article class="cell">
           <span class="step">02</span>
           <h2><code>pre_llm_call</code></h2>
-          <p>Selects guidance for this model request</p>
+          <p>Adds guidance. Not called for automatic review from Hermes 0.21.2</p>
         </article>
         <article class="cell">
           <span class="step">03</span>
@@ -245,7 +245,7 @@
         <article class="cell">
           <span class="step">04</span>
           <h2><code>pre_tool_call</code></h2>
-          <p>Checks the route, content, and retry target</p>
+          <p>Checks the route, private keys, and retry files</p>
         </article>
         <article class="cell">
           <span class="step">05</span>
@@ -258,11 +258,11 @@
           <p>USER, MEMORY, and skill files</p>
         </article>
       </div>
-      <p class="note">Direct learning-file edits and disallowed Curator terminal commands stop at step 04. Hermes owns validation, locks, history, and rollback at step 05.</p>
+      <p class="note"><code>write_file</code> and <code>patch</code> edits to learning files stop at step 04. At step 05, Hermes validates and saves. Skills have history and rollback. Memory does not.</p>
     </div>
 
     <div class="tier">
-      <div class="tier-name">Skill read check</div>
+      <div class="tier-name">Skill retry check</div>
       <div class="cells read-path flow">
         <article class="cell">
           <span class="step">A</span>
@@ -281,11 +281,11 @@
         </article>
         <article class="cell">
           <span class="step">D</span>
-          <h2>Matching write</h2>
-          <p>Restores Hermes's native read marker for each matching call</p>
+          <h2>Matching retry</h2>
+          <p>Needs a new read of every file it changes</p>
         </article>
       </div>
-      <p class="note">One rejected autonomous skill write may repeat after a fresh read of the same owner and exact file. A memory rejection closes learning for that review.</p>
+      <p class="note">After Hermes rejects an autonomous skill write, one retry may change the same files once each is read again. A rejected memory write closes learning for that review.</p>
     </div>
 
     <div class="tier">
@@ -303,10 +303,6 @@
           <h2>Path resolution</h2>
           <p>The exact native file target</p>
         </article>
-        <article class="cell">
-          <h2>Read marker</h2>
-          <p>Confirmed skill read in this tool context</p>
-        </article>
       </div>
       <p class="note">The plugin checks these contracts before registration. A missing contract stops the plugin.</p>
     </div>
@@ -314,11 +310,11 @@
 
   <aside class="legend" aria-label="Diagram legend">
     <span><i class="line"></i><b>Black</b> primary write path</span>
-    <span><i class="line green"></i><b>Green</b> skill-read verification</span>
+    <span><i class="line green"></i><b>Green</b> skill retry check</span>
     <span><i class="swatch"></i><b>Gray</b> required Hermes contract</span>
   </aside>
 
-  <footer>Hermes Learn Policy 0.8.3 | Scope: one isolated Hermes profile</footer>
+  <footer>Hermes Learn Policy 0.8.5 | Scope: one isolated Hermes profile</footer>
 </main>
 </body>
 </html>

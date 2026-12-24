@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import threading
+from collections import OrderedDict
 from pathlib import Path
 
 from hermes_constants import get_hermes_home
@@ -13,18 +14,19 @@ from hermes_constants import get_hermes_home
 from .compat import (
     current_write_origin,
     file_mutation_targets,
-    mark_native_background_review_skill_read,
     resolve_native_file_path,
 )
 
-PRIVATE_KEY_RE = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
+PRIVATE_KEY_RE = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")
+# Text to find in a file or entry. It is not saved, so removing a key still works.
+_SEARCH_FIELDS = {"old_string", "old_text"}
 _STATE_LIMIT = 256
 _STATE_LOCK = threading.Lock()
-_RECOVERY = {}
-_READ_RECEIPTS = {}
-_LANES = {}
+# Autonomous turns by (session id, turn id), the longest idle first.
+_TURNS = OrderedDict()
 _VIEW_GENERATION = 0
-_STATE_SATURATED = False
+# A rejected create cannot be retried: there is no file to read again.
+_RETRY_ACTIONS = {"edit", "patch", "delete", "write_file", "remove_file"}
 _CURATOR_READ_COMMANDS = {
     "df",
     "du",
@@ -84,36 +86,25 @@ Curator may change skills only.
 Keep Curator's native rules for ownership, pins, archive and delete operations, and provenance. Use terminal only for approved read-only inspection commands. Use `skill_manage` for every durable change."""
 
 
-def _purge_superseded_turns_locked(session_id, turn_id):
-    """Remove older turns from one session without evicting other active turns."""
-    global _STATE_SATURATED
-    session_id, turn_id = str(session_id), str(turn_id)
-    for mapping in (_LANES, _RECOVERY, _READ_RECEIPTS):
-        for key in tuple(mapping):
-            if key[0] == session_id and key[1] != turn_id:
-                mapping.pop(key, None)
-    _STATE_SATURATED = any(
-        len(mapping) >= _STATE_LIMIT
-        for mapping in (_LANES, _RECOVERY, _READ_RECEIPTS)
-    )
+def _turn_state_locked(turn, lane):
+    """Return the record of an autonomous turn, making room for a new one.
 
-
-def _bounded_store_locked(mapping, key, value):
-    global _STATE_SATURATED
-    if key not in mapping and len(mapping) >= _STATE_LIMIT:
-        _STATE_SATURATED = True
-        return False
-    mapping[key] = value
-    return True
+    None of the plugin's hooks reports the end of a turn, so the turn that has
+    been idle the longest makes room. Every tool call keeps its turn recent.
+    """
+    state = _TURNS.setdefault(turn, {"lane": lane, "reads": {}, "rejected": None})
+    _TURNS.move_to_end(turn)
+    while len(_TURNS) > _STATE_LIMIT:
+        _TURNS.popitem(last=False)
+    return state
 
 
 def _remember_lane(session_id, turn_id, lane):
-    if not session_id or not turn_id:
+    turn = _turn_key(session_id, turn_id)
+    if turn is None:
         return
-    key = (str(session_id), str(turn_id))
     with _STATE_LOCK:
-        _purge_superseded_turns_locked(*key)
-        _bounded_store_locked(_LANES, key, lane)
+        _turn_state_locked(turn, lane)
 
 
 def pre_llm_call(platform="", session_id="", turn_id="", **_):
@@ -124,13 +115,14 @@ def pre_llm_call(platform="", session_id="", turn_id="", **_):
         _remember_lane(session_id, turn_id, "background_review")
         guidance = BACKGROUND_GUIDANCE
     else:
-        _remember_lane(session_id, turn_id, "foreground")
         guidance = FOREGROUND_GUIDANCE
     return {"context": f"{LEARNING_QUALITY_GUIDANCE}\n\n{guidance}"}
 
 
 def _digest(value):
-    return hashlib.sha256(str(value or "").encode()).hexdigest()
+    # Model output can hold half of a split character, which plain UTF-8 refuses.
+    text = str(value or "").encode("utf-8", "surrogatepass")
+    return hashlib.sha256(text).hexdigest()
 
 
 def _turn_key(session_id, turn_id):
@@ -139,106 +131,142 @@ def _turn_key(session_id, turn_id):
     return (str(session_id), str(turn_id))
 
 
-def _owner_digest(args):
-    return _digest(args.get("name")) if isinstance(args, dict) else _digest("")
+def _parse_json(value):
+    """Decode JSON text; return any other value unchanged."""
+    if not isinstance(value, str):
+        return value
+    try:
+        return json.loads(value)
+    except (ValueError, RecursionError):
+        return value
 
 
-def _target_label(args):
-    if not isinstance(args, dict):
+def _operations(args):
+    """The entries of an `operations` call, or None for the older flat call.
+
+    Some models send the list, or an entry, as JSON text. Hermes may decode it
+    only after this hook has run, so decode it here as well.
+    """
+    operations = _parse_json(args.get("operations"))
+    if operations is None:
         return None
-    action = str(args.get("action") or "")
-    if action not in {"edit", "patch", "delete", "write_file", "remove_file"}:
-        return None
-    return str(args.get("file_path") or "SKILL.md")
+    if not isinstance(operations, (list, tuple)):
+        operations = [operations]
+    return [_parse_json(operation) for operation in operations]
 
 
-def _receipt_key(session_id, turn_id, args):
-    turn = _turn_key(session_id, turn_id)
-    target = _target_label(args)
-    if turn is None or target is None:
-        return None
-    return (*turn, _owner_digest(args), _digest(target))
+def _file_key(name, file_path):
+    return (_digest(name), _digest(file_path or "SKILL.md"))
 
 
-def _recovery_target_digest(args):
-    if not isinstance(args, dict):
-        return _digest("SKILL.md")
-    return _digest(args.get("file_path") or "SKILL.md")
+def _skill_changes(args):
+    """The (action, file key) pairs a skill_manage call asks for.
+
+    The file key is None for an entry that is not a valid operation.
+    """
+    operations = _operations(args)
+    changes = []
+    for operation in [args] if operations is None else operations:
+        if not isinstance(operation, dict):
+            changes.append(("", None))
+            continue
+        action = str(operation.get("action") or "")
+        # These use SKILL.md as their file, whatever file_path says.
+        whole_skill = action in {"create", "edit", "delete"} or (
+            action == "patch" and operation.get("content")
+        )
+        file_path = None if whole_skill else operation.get("file_path")
+        name = operation.get("name") or args.get("name")
+        changes.append((action, _file_key(name, file_path)))
+    return changes
 
 
-def _autonomous_lane(session_id, turn_id):
-    turn = _turn_key(session_id, turn_id)
+def _turn_lane(turn):
+    """The kind of autonomous work a turn does, or None for any other turn.
+
+    From 0.21.2, Hermes does not call pre_llm_call for an automatic review, so
+    no lane is recorded for it. Its write origin still identifies it.
+    """
     if turn is None:
-        return False
-    with _STATE_LOCK:
-        lane = _LANES.get(turn)
-    return lane in {"background_review", "curator"}
-
-
-def _parse_skill_view_result(args, result):
-    if not isinstance(args, dict):
         return None
+    with _STATE_LOCK:
+        if turn in _TURNS:
+            _TURNS.move_to_end(turn)
+            return _TURNS[turn]["lane"]
+    if current_write_origin() == "background_review":
+        return "background_review"
+    return None
+
+
+def _read_skill_file(args, result):
+    """Whether a skill_view result confirms a read of the requested file."""
+    if not isinstance(args, dict):
+        return False
     try:
         payload = json.loads(result) if isinstance(result, str) else result
     except Exception:
-        return None
+        return False
     if not isinstance(payload, dict) or payload.get("success") is not True:
-        return None
+        return False
     if str(payload.get("name") or "") != str(args.get("name") or ""):
-        return None
-    expected = str(args.get("file_path") or "SKILL.md")
-    if args.get("file_path") and str(payload.get("file") or "") != expected:
-        return None
-    path = payload.get("_source_path")
-    if path is None and expected == "SKILL.md":
-        skill_dir = payload.get("skill_dir")
-        if isinstance(skill_dir, str) and Path(skill_dir).is_absolute():
-            path = str(Path(skill_dir) / "SKILL.md")
-        elif isinstance(payload.get("path"), str) and Path(payload["path"]).is_absolute():
-            path = payload["path"]
-    if not isinstance(path, str) or not Path(path).is_absolute():
-        return None
-    return Path(path).resolve()
+        return False
+    requested = args.get("file_path")
+    return not requested or str(payload.get("file") or "") == str(requested)
 
 
 def _remember_view(session_id, turn_id, args, result):
     global _VIEW_GENERATION
-    key = _receipt_key(session_id, turn_id, {
-        "action": "patch",
-        "name": args.get("name") if isinstance(args, dict) else "",
-        "file_path": args.get("file_path") if isinstance(args, dict) else None,
-    })
-    path = _parse_skill_view_result(args, result)
-    if key is None or path is None:
+    turn = _turn_key(session_id, turn_id)
+    lane = _turn_lane(turn)
+    if lane is None or not _read_skill_file(args, result):
         return
+    file = _file_key(args.get("name"), args.get("file_path"))
     with _STATE_LOCK:
         _VIEW_GENERATION += 1
-        _bounded_store_locked(_READ_RECEIPTS, key, (_VIEW_GENERATION, path))
+        reads = _turn_state_locked(turn, lane)["reads"]
+        reads.pop(file, None)
+        reads[file] = _VIEW_GENERATION
+        if len(reads) > _STATE_LIMIT:
+            reads.pop(next(iter(reads)))
 
 
 def _remember_rejection(session_id, turn_id, tool_name, args):
-    if not _autonomous_lane(session_id, turn_id):
-        return
     turn = _turn_key(session_id, turn_id)
-    if turn is None:
+    lane = _turn_lane(turn)
+    if lane is None:
         return
     with _STATE_LOCK:
-        if turn in _RECOVERY:
-            _RECOVERY[turn]["closed"] = True
+        state = _turn_state_locked(turn, lane)
+        if state["rejected"] is not None:
+            state["rejected"]["closed"] = True
             return
-        state = {
+        changes = _skill_changes(args) if tool_name == "skill_manage" else []
+        state["rejected"] = {
             "tool": str(tool_name),
-            "owner": _owner_digest(args) if tool_name == "skill_manage" else None,
-            "target": (
-                _recovery_target_digest(args)
-                if tool_name == "skill_manage"
-                else None
-            ),
+            "files": {file for _, file in changes if file is not None},
+            "deletes": {file for action, file in changes if action == "delete"},
             "rejected_generation": _VIEW_GENERATION,
             "consumed": False,
             "closed": tool_name != "skill_manage",
         }
-        _bounded_store_locked(_RECOVERY, turn, state)
+
+
+def _retry_allowed_locked(reads, recovery, args):
+    """Allow a retry only for rejected files that were all read again since."""
+    changes = _skill_changes(args)
+    return (
+        not recovery["closed"]
+        and not recovery["consumed"]
+        and recovery["tool"] == "skill_manage"
+        and bool(changes)
+        and all(
+            action in _RETRY_ACTIONS
+            # A delete removes every file, so only a rejected delete allows one.
+            and file in recovery["deletes" if action == "delete" else "files"]
+            and reads.get(file, 0) > recovery["rejected_generation"]
+            for action, file in changes
+        )
+    )
 
 
 def post_tool_call(
@@ -300,26 +328,26 @@ def _direct_owner(path, home, task_id=""):
     return None
 
 
-def _persisted_text(args):
-    values = [
-        value
-        for key in ("content", "new_text", "file_content", "new_string")
-        if isinstance((value := args.get(key)), str)
-    ]
-    for operation in args.get("operations") or []:
-        if not isinstance(operation, dict):
-            continue
-        values.extend(
-            value
-            for key in ("content", "new_text")
-            if isinstance((value := operation.get(key)), str)
-        )
-    return "\n".join(values)
+def _text_to_save(args):
+    """All text in a learning call except the text it only searches for."""
+    fields = {key: value for key, value in args.items() if key != "operations"}
+    values = []
+    for entry in (fields, *(_operations(args) or [])):
+        if isinstance(entry, dict):
+            values.extend(
+                value for key, value in entry.items() if key not in _SEARCH_FIELDS
+            )
+        else:
+            values.append(entry)
+    return "\n".join(
+        value if isinstance(value, str) else json.dumps(value, default=str)
+        for value in values
+    )
 
 
 def _pre_decision(tool_name, args, home, task_id=""):
     if tool_name in {"skill_manage", "memory"} and PRIVATE_KEY_RE.search(
-        _persisted_text(args)
+        _text_to_save(args)
     ):
         return {
             "action": "block",
@@ -351,21 +379,7 @@ def pre_tool_call(
 ):
     args = args if isinstance(args, dict) else {}
     turn = _turn_key(session_id, turn_id)
-    with _STATE_LOCK:
-        lane = _LANES.get(turn) if turn is not None else None
-        saturated = _STATE_SATURATED
-    if (
-        saturated
-        and current_write_origin() == "background_review"
-        and tool_name in {"skill_manage", "memory", "terminal"}
-    ):
-        return {
-            "action": "block",
-            "message": (
-                "learning-policy: autonomous learning state is full; "
-                "continue on a fresh turn"
-            ),
-        }
+    lane = _turn_lane(turn)
     if tool_name == "terminal" and lane == "curator":
         if not _curator_terminal_is_read_only(args.get("command")):
             return {
@@ -379,23 +393,20 @@ def pre_tool_call(
     if tool_name not in {"skill_manage", "memory", "write_file", "patch"}:
         return None
 
-    receipt_path = None
-    if tool_name == "skill_manage" and turn is not None:
-        receipt_key = _receipt_key(session_id, turn_id, args)
+    if tool_name in {"skill_manage", "memory"}:
         with _STATE_LOCK:
-            receipt = _READ_RECEIPTS.get(receipt_key) if receipt_key is not None else None
-            recovery = _RECOVERY.get(turn)
-            if lane in {"background_review", "curator"} and recovery is not None:
-                allowed = (
-                    not recovery["closed"]
-                    and not recovery["consumed"]
-                    and recovery["tool"] == "skill_manage"
-                    and recovery["owner"] == _owner_digest(args)
-                    and recovery["target"] == _recovery_target_digest(args)
-                    and receipt is not None
-                    and receipt[0] > recovery["rejected_generation"]
-                )
-                if not allowed:
+            state = _TURNS.get(turn)
+            recovery = state["rejected"] if state is not None else None
+            if recovery is not None and tool_name == "memory":
+                return {
+                    "action": "block",
+                    "message": (
+                        "learning-policy: a prior learning rejection closed "
+                        "writes for this review"
+                    ),
+                }
+            if recovery is not None:
+                if not _retry_allowed_locked(state["reads"], recovery, args):
                     return {
                         "action": "block",
                         "message": (
@@ -405,21 +416,7 @@ def pre_tool_call(
                     }
                 recovery["consumed"] = True
                 recovery["closed"] = True
-            receipt_path = receipt[1] if receipt is not None else None
-    elif tool_name == "memory" and turn is not None:
-        with _STATE_LOCK:
-            recovery = _RECOVERY.get(turn)
-            if lane in {"background_review", "curator"} and recovery is not None:
-                return {
-                    "action": "block",
-                    "message": (
-                        "learning-policy: a prior learning rejection closed "
-                        "writes for this review"
-                    ),
-                }
 
-    if receipt_path is not None and lane in {"background_review", "curator"}:
-        mark_native_background_review_skill_read(receipt_path)
     try:
         return _pre_decision(
             tool_name,

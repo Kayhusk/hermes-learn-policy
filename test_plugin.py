@@ -1,10 +1,14 @@
 import concurrent.futures
+import contextvars
 import importlib.util
 import inspect
+import itertools
 import json
 import os
+import re
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -12,6 +16,112 @@ from unittest.mock import patch
 import yaml
 
 ROOT = Path(__file__).parent
+REAL_HERMES = importlib.util.find_spec("hermes_constants") is not None
+
+
+def stand_in(name, **attributes):
+    module = types.ModuleType(name)
+    vars(module).update(attributes)
+    return module
+
+
+def stand_in_mutation_targets(tool_name, args):
+    if tool_name == "patch" and args.get("mode") == "patch":
+        return [
+            line.split(": ", 1)[1].strip()
+            for line in args["patch"].splitlines()
+            if re.match(r"\*\*\* (?:Update|Add|Delete) File: ", line)
+        ]
+    return [args["path"]] if args.get("path") else []
+
+
+def operations_schema(*text_fields):
+    fields = {name: {"type": "string"} for name in text_fields}
+    fields["action"] = {"type": "string", "enum": ["patch"]}
+    items = {"type": "object", "properties": fields}
+    return {
+        "parameters": {"properties": {"operations": {"type": "array", "items": items}}}
+    }
+
+
+def operation_text_fields(schema):
+    """Free-text fields Hermes advertises for one entry of `operations`."""
+    items = schema["parameters"]["properties"]["operations"]["items"]
+    return {
+        name
+        for shape in items.get("anyOf", [items])
+        for name, field in shape["properties"].items()
+        if field.get("type") == "string" and "enum" not in field
+    }
+
+
+def install_hermes_stand_ins():
+    """Provide the few Hermes names the tests use when Hermes is not installed.
+
+    CI installs a released Hermes, so there the same tests run against the real modules.
+    """
+    home_override = contextvars.ContextVar("home_override", default=None)
+    write_origin = contextvars.ContextVar("write_origin", default="foreground")
+    session_cwds = {}
+
+    def get_hermes_home():
+        return Path(
+            home_override.get()
+            or os.environ.get("HERMES_HOME")
+            or Path.home() / ".hermes"
+        )
+
+    def resolve_path_for_task(path, task_id="default"):
+        base = session_cwds.get(task_id, os.getcwd())
+        return (Path(base) / Path(path).expanduser()).resolve()
+
+    for module in (
+        stand_in("agent", __path__=[]),
+        stand_in("tools", __path__=[]),
+        stand_in(
+            "hermes_constants",
+            get_hermes_home=get_hermes_home,
+            set_hermes_home_override=home_override.set,
+            reset_hermes_home_override=home_override.reset,
+        ),
+        stand_in(
+            "agent.tool_dispatch_helpers",
+            _extract_file_mutation_targets=stand_in_mutation_targets,
+        ),
+        stand_in("tools.file_tools", _resolve_path_for_task=resolve_path_for_task),
+        stand_in(
+            "tools.skill_provenance",
+            get_current_write_origin=write_origin.get,
+            set_current_write_origin=write_origin.set,
+            reset_current_write_origin=write_origin.reset,
+        ),
+        stand_in(
+            "tools.skill_manager_tool",
+            SKILL_MANAGE_SCHEMA=operations_schema(
+                "name",
+                "content",
+                "category",
+                "old_string",
+                "new_string",
+                "file_path",
+                "file_content",
+            ),
+        ),
+        stand_in(
+            "tools.memory_tool",
+            MEMORY_SCHEMA=operations_schema("content", "new_text", "old_text"),
+        ),
+        stand_in(
+            "tools.terminal_tool",
+            record_session_cwd=session_cwds.__setitem__,
+            clear_session_cwd=lambda task_id: session_cwds.pop(task_id, None),
+        ),
+    ):
+        sys.modules[module.__name__] = module
+
+
+if not REAL_HERMES:
+    install_hermes_stand_ins()
 
 
 def load_plugin():
@@ -29,10 +139,127 @@ def load_plugin():
     return module
 
 
+def start_review(plugin, turn_id):
+    ids = {"session_id": f"session-{turn_id}", "turn_id": turn_id}
+    gate = sys.modules["hermes_learn_policy.gate"]
+    with patch.object(gate, "current_write_origin", return_value="background_review"):
+        plugin.pre_llm_call(platform="telegram", **ids)
+    return ids
+
+
+def reject_skill_write(plugin, ids, args):
+    plugin.post_tool_call(
+        tool_name="skill_manage",
+        args=args,
+        result='{"success": false, "error": "native rejection"}',
+        status="error",
+        **ids,
+    )
+
+
+def read_skill_file(plugin, ids, name, file_path=None):
+    args = {"name": name}
+    result = {"success": True, "name": name, "_source_path": f"/tmp/{name}/SKILL.md"}
+    if file_path:
+        args["file_path"] = result["file"] = file_path
+        result["_source_path"] = f"/tmp/{name}/{file_path}"
+    plugin.post_tool_call(
+        tool_name="skill_view",
+        args=args,
+        result=json.dumps(result),
+        status="ok",
+        **ids,
+    )
+
+
+def patch_operation(name, new_string="b", old_string="a", **extra):
+    return {
+        "action": "patch",
+        "name": name,
+        "old_string": old_string,
+        "new_string": new_string,
+        **extra,
+    }
+
+
+class ReviewHost:
+    """Imitate how Hermes runs the tool calls of one turn.
+
+    Hermes 0.21.2 to 1.1.0 skip pre_llm_call in an automatic review. Every
+    release from 0.21.0 to 1.1.0 sets the write origin before that point.
+    """
+
+    def __init__(
+        self,
+        plugin,
+        home,
+        *,
+        session_id="session-host",
+        origin="background_review",
+        pre_llm_call=True,
+    ):
+        self.home = home
+        self.origin = origin
+        self.hooks = {}
+        self.ids = {"session_id": session_id, "turn_id": f"{session_id}:turn"}
+        plugin.register(types.SimpleNamespace(register_hook=self.hooks.__setitem__))
+        if pre_llm_call:
+            self.run_hook("pre_llm_call", platform="telegram")
+
+    def run_hook(self, name, **payload):
+        from tools.skill_provenance import (
+            reset_current_write_origin,
+            set_current_write_origin,
+        )
+
+        token = set_current_write_origin(self.origin)
+        try:
+            # Hermes runs hooks in a copied context, so variables set there are lost.
+            return contextvars.copy_context().run(
+                self.hooks[name], **payload, **self.ids, telemetry_schema_version=1
+            )
+        finally:
+            reset_current_write_origin(token)
+
+    def call(self, tool_name, args):
+        decision = self.run_hook("pre_tool_call", tool_name=tool_name, args=args)
+        if decision and decision["action"] == "block":
+            result, status = {"error": decision["message"]}, "blocked"
+        else:
+            result = getattr(self, tool_name)(args)
+            status = "error" if result.get("error") else "ok"
+        self.run_hook(
+            "post_tool_call",
+            tool_name=tool_name,
+            args=args,
+            result=json.dumps(result),
+            status=status,
+        )
+        return status
+
+    def skill_file(self, name):
+        return self.home / "skills" / name / "SKILL.md"
+
+    def skill_view(self, args):
+        path = self.skill_file(args["name"])
+        content = path.read_text(encoding="utf-8")
+        return {"success": True, "name": args["name"], "content": content}
+
+    def skill_manage(self, args):
+        for operation in args.get("operations") or [args]:
+            path = self.skill_file(operation["name"])
+            content = path.read_text(encoding="utf-8")
+            if operation["old_string"] not in content:
+                return {"success": False, "error": "old_string not found"}
+            content = content.replace(operation["old_string"], operation["new_string"])
+            path.write_text(content, encoding="utf-8")
+        return {"success": True}
+
+
 class PluginContractTest(unittest.TestCase):
-    def test_manifest_declares_v084_dynamic_hooks(self):
+    def test_manifest_declares_v085_dynamic_hooks(self):
         manifest = yaml.safe_load((ROOT / "plugin.yaml").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "0.8.4")
+        self.assertEqual(manifest["version"], "0.8.5")
         self.assertEqual(manifest["author"], "Edward Anthony Escudero Bowie")
         self.assertEqual(manifest["license"], "MIT")
         self.assertEqual(manifest.get("manifest_version", 1), 1)
@@ -199,17 +426,27 @@ class PluginContractTest(unittest.TestCase):
         self.assertEqual(blocked["action"], "block")
         self.assertIn("exact file", blocked["message"])
 
-    def test_exact_post_rejection_view_bridges_one_retry_then_closes_review(self):
+    def test_exact_post_rejection_view_allows_one_retry_then_closes_review(self):
         plugin = load_plugin()
         gate = sys.modules["hermes_learn_policy.gate"]
         args = {"action": "patch", "name": "demo", "old_string": "a", "new_string": "b"}
         ids = {"session_id": "session-view", "turn_id": "turn-view"}
         target = "/tmp/learn-policy-demo/SKILL.md"
-        marked = []
         with patch.object(gate, "current_write_origin", return_value="background_review"):
             plugin.pre_llm_call(platform="telegram", **ids)
         plugin.post_tool_call(
             tool_name="skill_manage", args=args, status="error", **ids
+        )
+        self.assertEqual(
+            plugin.pre_tool_call("skill_manage", args, **ids)["action"], "block"
+        )
+
+        plugin.post_tool_call(
+            tool_name="skill_view",
+            args={"name": "demo"},
+            result=json.dumps({"success": False, "error": "missing"}),
+            status="ok",
+            **ids,
         )
         self.assertEqual(
             plugin.pre_tool_call("skill_manage", args, **ids)["action"], "block"
@@ -233,11 +470,7 @@ class PluginContractTest(unittest.TestCase):
             status="ok",
             **ids,
         )
-        with patch.object(
-            gate, "mark_native_background_review_skill_read", side_effect=marked.append
-        ):
-            self.assertIsNone(plugin.pre_tool_call("skill_manage", args, **ids))
-        self.assertEqual(marked, [Path(target)])
+        self.assertIsNone(plugin.pre_tool_call("skill_manage", args, **ids))
         plugin.post_tool_call(tool_name="skill_manage", args=args, status="ok", **ids)
         self.assertEqual(
             plugin.pre_tool_call("skill_manage", args, **ids)["action"], "block"
@@ -249,184 +482,315 @@ class PluginContractTest(unittest.TestCase):
             "block",
         )
 
-    def test_read_bridge_marks_each_matching_call_only_for_exact_successful_target(self):
-        plugin = load_plugin()
-        gate = sys.modules["hermes_learn_policy.gate"]
-        args = {
-            "action": "patch",
-            "name": "demo",
-            "file_path": "references/check.md",
-            "old_string": "a",
-            "new_string": "b",
+    def test_loads_on_every_released_hermes_module_layout(self):
+        def resolver(path, task_id="default"):
+            return Path("/resolved") / path
+
+        has_resolver = {"_resolve_path_for_task": resolver}
+        # None makes the import fail, as it does where the module does not exist.
+        layouts = {
+            "0.21.0": {
+                "tools.file_tools": stand_in("tools.file_tools", **has_resolver),
+                "tools.skill_manager_guards": None,
+                "tools.builtin.files.tool": None,
+            },
+            "0.21.1 to 1.0.2": {
+                "tools.file_tools": stand_in("tools.file_tools", **has_resolver),
+                "tools.builtin.files.tool": None,
+            },
+            "1.0.3 to 1.1.0, without the forwarded old name": {
+                "tools.file_tools": None,
+                "tools.builtin.files.tool": stand_in(
+                    "tools.builtin.files.tool", **has_resolver
+                ),
+            },
         }
-        ids = {"session_id": "session-bridge", "turn_id": "turn-bridge"}
-        target = "/tmp/learn-policy-demo/references/check.md"
-        with patch.object(gate, "current_write_origin", return_value="background_review"):
-            plugin.pre_llm_call(platform="telegram", **ids)
-        plugin.post_tool_call(
-            tool_name="skill_view",
-            args={"name": "demo", "file_path": "references/check.md"},
-            result=json.dumps(
-                {"success": True, "name": "demo", "file": "references/check.md", "_source_path": target}
-            ),
-            status="ok",
-            **ids,
-        )
-        marked = []
-        with patch.object(
-            gate, "mark_native_background_review_skill_read", side_effect=marked.append
-        ):
-            self.assertIsNone(plugin.pre_tool_call("skill_manage", args, **ids))
-            self.assertIsNone(plugin.pre_tool_call("skill_manage", args, **ids))
-            self.assertIsNone(
-                plugin.pre_tool_call(
-                    "skill_manage", dict(args, file_path="references/other.md"), **ids
+        for release, modules in layouts.items():
+            with self.subTest(release=release), patch.dict(sys.modules, modules):
+                plugin = load_plugin()
+                hooks = {}
+                plugin.register(
+                    types.SimpleNamespace(register_hook=hooks.__setitem__)
                 )
-            )
-        self.assertEqual(marked, [Path(target), Path(target)])
+                self.assertEqual(
+                    set(hooks), {"pre_llm_call", "pre_tool_call", "post_tool_call"}
+                )
+                compat = sys.modules["hermes_learn_policy.compat"]
+                self.assertEqual(
+                    compat.resolve_native_file_path("x"), Path("/resolved/x")
+                )
 
-        bad = {"session_id": "session-bad", "turn_id": "turn-bad"}
-        with patch.object(gate, "current_write_origin", return_value="background_review"):
-            plugin.pre_llm_call(platform="telegram", **bad)
-        plugin.post_tool_call(
-            tool_name="skill_view",
-            args={"name": "demo", "file_path": "references/check.md"},
-            result=json.dumps({"success": False, "error": "missing"}),
-            status="ok",
-            **bad,
-        )
-        marked.clear()
-        with patch.object(
-            gate, "mark_native_background_review_skill_read", side_effect=marked.append
-        ):
-            self.assertIsNone(plugin.pre_tool_call("skill_manage", args, **bad))
-        self.assertEqual(marked, [])
-
-    def test_read_bridge_accepts_native_main_skill_result_shape(self):
+    def test_operations_retry_is_allowed_once_after_reading_the_file_again(self):
         plugin = load_plugin()
-        gate = sys.modules["hermes_learn_policy.gate"]
-        ids = {"session_id": "session-shape", "turn_id": "turn-shape"}
-        args = {"action": "patch", "name": "demo", "old_string": "a", "new_string": "b"}
-        skill_dir = "/tmp/native-shape/demo"
-        with patch.object(gate, "current_write_origin", return_value="background_review"):
-            plugin.pre_llm_call(platform="telegram", **ids)
-        plugin.post_tool_call(
-            tool_name="skill_view",
-            args={"name": "demo"},
-            result=json.dumps(
+        retries = {
+            "list": [patch_operation("demo", "fixed")],
+            # Hermes parses a JSON-encoded list after the hook has run.
+            "json text": json.dumps([patch_operation("demo", "fixed")]),
+        }
+        for label, operations in retries.items():
+            with self.subTest(operations=label):
+                ids = start_review(plugin, f"turn-operations-{label}")
+                rejected = {"operations": [patch_operation("demo")]}
+                retry = {"operations": operations}
+                read_skill_file(plugin, ids, "demo")
+                self.assertIsNone(plugin.pre_tool_call("skill_manage", rejected, **ids))
+                reject_skill_write(plugin, ids, rejected)
+
+                blocked = plugin.pre_tool_call("skill_manage", retry, **ids)
+                self.assertEqual(blocked["action"], "block")
+
+                read_skill_file(plugin, ids, "demo")
+                self.assertIsNone(plugin.pre_tool_call("skill_manage", retry, **ids))
+                again = plugin.pre_tool_call("skill_manage", retry, **ids)
+                self.assertEqual(again["action"], "block")
+
+    def test_operations_retry_needs_every_file_it_changes_read_again(self):
+        plugin = load_plugin()
+        ids = start_review(plugin, "turn-operations-batch")
+        batch = {
+            "operations": [
+                patch_operation("demo"),
+                patch_operation("demo", file_path="references/api.md"),
+                patch_operation("index"),
+            ]
+        }
+        reject_skill_write(plugin, ids, batch)
+        read_skill_file(plugin, ids, "demo")
+        read_skill_file(plugin, ids, "index")
+        blocked = plugin.pre_tool_call("skill_manage", batch, **ids)
+        self.assertEqual(blocked["action"], "block")
+
+        read_skill_file(plugin, ids, "demo", "references/api.md")
+        self.assertIsNone(plugin.pre_tool_call("skill_manage", batch, **ids))
+
+    def test_operations_retry_cannot_add_or_switch_targets(self):
+        plugin = load_plugin()
+        ids = start_review(plugin, "turn-operations-switch")
+        rejected = patch_operation("demo", file_path="references/api.md")
+        reject_skill_write(plugin, ids, {"operations": [rejected]})
+        read_skill_file(plugin, ids, "demo")
+        read_skill_file(plugin, ids, "demo", "references/api.md")
+        read_skill_file(plugin, ids, "sibling")
+        for operations in (
+            [patch_operation("sibling")],
+            [patch_operation("demo")],
+            [rejected, patch_operation("sibling")],
+            [rejected, {"action": "create", "name": "new", "content": "x"}],
+            # A full rewrite changes SKILL.md whatever file_path says.
+            [
                 {
-                    "success": True,
+                    "action": "patch",
                     "name": "demo",
-                    "path": "software-development/demo/SKILL.md",
-                    "skill_dir": skill_dir,
+                    "content": "x",
+                    "file_path": "references/api.md",
                 }
-            ),
-            status="ok",
-            **ids,
-        )
-        marked = []
-        with patch.object(
-            gate, "mark_native_background_review_skill_read", side_effect=marked.append
+            ],
+            [rejected, "not an operation"],
+            [],
         ):
-            self.assertIsNone(plugin.pre_tool_call("skill_manage", args, **ids))
-        self.assertEqual(marked, [Path(skill_dir) / "SKILL.md"])
+            with self.subTest(operations=operations):
+                blocked = plugin.pre_tool_call(
+                    "skill_manage", {"operations": operations}, **ids
+                )
+                self.assertEqual(blocked["action"], "block")
+        self.assertIsNone(
+            plugin.pre_tool_call("skill_manage", {"operations": [rejected]}, **ids)
+        )
 
-    def test_bridge_replays_receipt_into_native_background_context(self):
+    def test_unchanged_reread_counts_as_a_read_in_both_call_shapes(self):
         plugin = load_plugin()
-        from tools.skill_manager_guards import (
-            _background_review_has_read,
-            _reset_background_review_read_marks,
-        )
-        from tools.skill_provenance import (
-            BACKGROUND_REVIEW,
-            reset_current_write_origin,
-            set_current_write_origin,
-        )
-
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "demo" / "SKILL.md"
-            target.parent.mkdir()
-            target.write_text("demo", encoding="utf-8")
-            ids = {"session_id": "session-native", "turn_id": "turn-native"}
-            args = {
-                "action": "patch",
-                "name": "demo",
-                "old_string": "a",
-                "new_string": "b",
-            }
-            token = set_current_write_origin(BACKGROUND_REVIEW)
-            try:
-                _reset_background_review_read_marks()
-                plugin.pre_llm_call(platform="telegram", **ids)
+        for label, args in (
+            ("flat", patch_operation("demo")),
+            ("operations", {"operations": [patch_operation("demo")]}),
+        ):
+            with self.subTest(shape=label):
+                ids = start_review(plugin, f"turn-unchanged-{label}")
+                reject_skill_write(plugin, ids, args)
+                # Hermes 0.21.0 to 0.21.3 answer a repeat view of an unchanged file this way.
                 plugin.post_tool_call(
                     tool_name="skill_view",
                     args={"name": "demo"},
                     result=json.dumps(
-                        {"success": True, "name": "demo", "path": str(target)}
+                        {
+                            "success": True,
+                            "status": "unchanged",
+                            "name": "demo",
+                            "file": "SKILL.md",
+                            "content_returned": False,
+                        }
                     ),
                     status="ok",
                     **ids,
                 )
                 self.assertIsNone(plugin.pre_tool_call("skill_manage", args, **ids))
-                self.assertTrue(_background_review_has_read(target))
-            finally:
-                _reset_background_review_read_marks()
-                reset_current_write_origin(token)
 
-    def test_bridge_allows_real_native_background_patch_after_worker_mark_loss(self):
+    def test_private_key_check_covers_every_field_that_can_be_saved(self):
         plugin = load_plugin()
-        from tools.skill_manager_guards import _reset_background_review_read_marks
-        from tools.skill_manager_tool import skill_manage
-        from tools.skill_provenance import (
-            BACKGROUND_REVIEW,
-            reset_current_write_origin,
-            set_current_write_origin,
-        )
+        from tools.memory_tool import MEMORY_SCHEMA
+        from tools.skill_manager_tool import SKILL_MANAGE_SCHEMA
 
-        content = """---
-name: bridge-demo
-description: Use when testing the native read bridge.
----
+        private_key = "-----BEGIN " + "PRIVATE KEY-----"
+        fields = {
+            "skill_manage": operation_text_fields(SKILL_MANAGE_SCHEMA)
+            | {"content", "new_string", "file_content"},
+            "memory": operation_text_fields(MEMORY_SCHEMA) | {"content", "new_text"},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for tool_name, names in fields.items():
+                for field in sorted(names):
+                    operation = {"action": "patch", field: f"text\n{private_key}\n"}
+                    for shape, args in (
+                        ("flat", operation),
+                        ("operations", {"operations": [{"action": "patch"}, operation]}),
+                        ("json text", {"operations": json.dumps([operation])}),
+                    ):
+                        with self.subTest(tool=tool_name, field=field, shape=shape):
+                            result = plugin.pre_tool_call(tool_name, args, home=tmp)
+                            if field in {"old_string", "old_text"}:
+                                # Text to find is not saved, so a key can still be removed.
+                                self.assertIsNone(result)
+                            else:
+                                self.assertIsNotNone(result)
+                                self.assertIn("private-key", result["message"])
 
-# Bridge demo
+    def test_delete_is_a_retry_only_for_a_rejected_delete_of_that_skill(self):
+        plugin = load_plugin()
+        delete = {"action": "delete", "name": "demo", "absorbed_into": "other"}
+        support = "references/api.md"
+        shapes = {"flat": lambda op: op, "operations": lambda op: {"operations": [op]}}
+        for label, shape in shapes.items():
+            for number, (rejected, retry, allowed) in enumerate((
+                (patch_operation("demo"), delete, False),
+                (
+                    patch_operation("demo", file_path=support),
+                    dict(delete, file_path=support),
+                    False,
+                ),
+                ({"action": "delete", "name": "demo"}, delete, True),
+                ({"action": "delete", "name": "other"}, delete, False),
+            )):
+                with self.subTest(shape=label, rejected=rejected):
+                    ids = start_review(plugin, f"turn-delete-{label}-{number}")
+                    reject_skill_write(plugin, ids, shape(rejected))
+                    read_skill_file(plugin, ids, "demo")
+                    read_skill_file(plugin, ids, "demo", support)
+                    result = plugin.pre_tool_call("skill_manage", shape(retry), **ids)
+                    if allowed:
+                        self.assertIsNone(result)
+                    else:
+                        self.assertIsNotNone(result)
+                        self.assertEqual(result["action"], "block")
 
-Original body.
-"""
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(
-            os.environ, {"HERMES_HOME": tmp}
+    def test_broken_characters_do_not_stop_the_check_or_the_retry_limit(self):
+        plugin = load_plugin()
+        half_emoji = "demo-\ud83d"
+        for field in ("name", "file_path", "new_string"):
+            operation = dict(patch_operation("demo"), **{field: half_emoji})
+            for shape, args in (
+                ("flat", operation),
+                ("operations", {"operations": [operation]}),
+                ("json text", {"operations": json.dumps([operation])}),
+            ):
+                with self.subTest(field=field, shape=shape):
+                    ids = start_review(plugin, f"turn-broken-{field}-{shape}")
+                    self.assertIsNone(plugin.pre_tool_call("skill_manage", args, **ids))
+                    reject_skill_write(plugin, ids, args)
+                    blocked = plugin.pre_tool_call("skill_manage", args, **ids)
+                    self.assertIsNotNone(blocked)
+                    self.assertEqual(blocked["action"], "block")
+
+    def test_private_key_check_knows_the_common_key_headers(self):
+        plugin = load_plugin()
+        for kind in (
+            "PRIVATE KEY",
+            "RSA PRIVATE KEY",
+            "OPENSSH PRIVATE KEY",
+            "ENCRYPTED PRIVATE KEY",
+            "PGP PRIVATE KEY BLOCK",
         ):
-            token = set_current_write_origin(BACKGROUND_REVIEW)
-            try:
-                created = json.loads(
-                    skill_manage(action="create", name="bridge-demo", content=content)
+            with self.subTest(kind=kind):
+                args = {"operations": [{"action": "add", "content": f"-----BEGIN {kind}-----"}]}
+                result = plugin.pre_tool_call("memory", args, home="/tmp")
+                self.assertIsNotNone(result)
+                self.assertIn("private-key", result["message"])
+        public = {"action": "add", "content": "-----BEGIN PGP PUBLIC KEY BLOCK-----"}
+        self.assertIsNone(plugin.pre_tool_call("memory", public, home="/tmp"))
+
+    def test_rejected_write_new_read_and_retry_from_end_to_end(self):
+        """Run a whole review through the registered hooks, in both call formats.
+
+        ReviewHost copies the order Hermes uses for a tool call: pre_tool_call in
+        a copied context, then the tool, then post_tool_call with a status taken
+        from the result. Its two tools are small imitations.
+
+        This does not prove that Hermes itself calls the hooks this way, reports
+        these results or accepts the retry. No Hermes agent, tool or hook
+        dispatcher runs here, even where Hermes is installed.
+        """
+        shapes = {"flat": lambda op: op, "operations": lambda op: {"operations": [op]}}
+        for label, pre_llm_call in itertools.product(shapes, (True, False)):
+            shape = shapes[label]
+            with (
+                self.subTest(shape=label, pre_llm_call=pre_llm_call),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                host = ReviewHost(
+                    load_plugin(), Path(tmp), pre_llm_call=pre_llm_call
                 )
-                self.assertTrue(created["success"], created)
-                target = Path(tmp) / "skills" / "bridge-demo" / "SKILL.md"
-                _reset_background_review_read_marks()
-                ids = {"session_id": "session-real", "turn_id": "turn-real"}
-                plugin.pre_llm_call(platform="telegram", **ids)
-                plugin.post_tool_call(
-                    tool_name="skill_view",
-                    args={"name": "bridge-demo"},
-                    result=json.dumps(
-                        {"success": True, "name": "bridge-demo", "path": str(target)}
-                    ),
-                    status="ok",
-                    **ids,
+                skill = Path(tmp) / "skills" / "demo" / "SKILL.md"
+                skill.parent.mkdir(parents=True)
+                skill.write_text("old text", encoding="utf-8")
+                wrong = shape(patch_operation("demo", "new text", old_string="missing"))
+                right = shape(patch_operation("demo", "new text", old_string="old text"))
+
+                self.assertEqual(host.call("skill_view", {"name": "demo"}), "ok")
+                self.assertEqual(host.call("skill_manage", wrong), "error")
+                self.assertEqual(host.call("skill_manage", right), "blocked")
+                self.assertEqual(skill.read_text(encoding="utf-8"), "old text")
+
+                self.assertEqual(host.call("skill_view", {"name": "demo"}), "ok")
+                self.assertEqual(host.call("skill_manage", right), "ok")
+                self.assertEqual(skill.read_text(encoding="utf-8"), "new text")
+
+                self.assertEqual(host.call("skill_view", {"name": "demo"}), "ok")
+                self.assertEqual(host.call("skill_manage", right), "blocked")
+
+    def test_rejected_memory_write_closes_a_review_without_pre_llm_call(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = ReviewHost(load_plugin(), Path(tmp), pre_llm_call=False)
+            memory = {"target": "memory", "operations": [{"action": "add", "content": "x"}]}
+            host.run_hook(
+                "post_tool_call", tool_name="memory", args=memory, status="error"
+            )
+            skill = {"operations": [{"action": "create", "name": "new", "content": "x"}]}
+            for tool_name, args in (("memory", memory), ("skill_manage", skill)):
+                with self.subTest(tool=tool_name):
+                    blocked = host.run_hook(
+                        "pre_tool_call", tool_name=tool_name, args=args
+                    )
+                    self.assertIsNotNone(blocked)
+                    self.assertEqual(blocked["action"], "block")
+
+    def test_retry_limit_never_starts_outside_autonomous_work(self):
+        # "assistant_tool" is the origin Hermes sets for an ordinary turn.
+        for pre_llm_call in (True, False):
+            with (
+                self.subTest(pre_llm_call=pre_llm_call),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                host = ReviewHost(
+                    load_plugin(),
+                    Path(tmp),
+                    origin="assistant_tool",
+                    pre_llm_call=pre_llm_call,
                 )
-                args = {
-                    "action": "patch",
-                    "name": "bridge-demo",
-                    "old_string": "Original body.",
-                    "new_string": "Updated body.",
-                }
-                self.assertIsNone(plugin.pre_tool_call("skill_manage", args, **ids))
-                patched = json.loads(skill_manage(**args))
-                self.assertTrue(patched["success"], patched)
-                self.assertIn("Updated body.", target.read_text(encoding="utf-8"))
-            finally:
-                _reset_background_review_read_marks()
-                reset_current_write_origin(token)
+                args = {"operations": [patch_operation("demo")]}
+                host.run_hook(
+                    "post_tool_call", tool_name="skill_manage", args=args, status="error"
+                )
+                self.assertIsNone(
+                    host.run_hook("pre_tool_call", tool_name="skill_manage", args=args)
+                )
 
     def test_review_retry_allowance_is_consumed_atomically(self):
         plugin = load_plugin()
@@ -450,14 +814,13 @@ Original body.
             **ids,
         )
 
-        with patch.object(gate, "mark_native_background_review_skill_read"):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-                results = list(
-                    executor.map(
-                        lambda _: plugin.pre_tool_call("skill_manage", args, **ids),
-                        range(2),
-                    )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(
+                executor.map(
+                    lambda _: plugin.pre_tool_call("skill_manage", args, **ids),
+                    range(2),
                 )
+            )
 
         self.assertEqual(sum(result is None for result in results), 1)
         blocked = [result for result in results if result is not None]
@@ -592,37 +955,90 @@ Original body.
         self.assertEqual(blocked["action"], "block")
         self.assertIn("memory(target='user')", blocked["message"])
 
-    def test_state_pressure_never_evicts_an_active_rejected_review(self):
+    def test_newest_of_257_sessions_can_still_learn_and_keeps_its_retry_rule(self):
+        for origin, pre_llm_call in (
+            ("assistant_tool", True),
+            ("background_review", True),
+            ("background_review", False),
+        ):
+            with (
+                self.subTest(earlier_turns=origin, pre_llm_call=pre_llm_call),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                plugin = load_plugin()
+                rejected = {"operations": [patch_operation("demo", old_string="missing")]}
+                for index in range(256):
+                    earlier = ReviewHost(
+                        plugin,
+                        Path(tmp),
+                        session_id=f"session-{index}",
+                        origin=origin,
+                        pre_llm_call=pre_llm_call,
+                    )
+                    earlier.run_hook(
+                        "post_tool_call",
+                        tool_name="skill_view",
+                        args={"name": "demo"},
+                        result='{"success": true, "name": "demo"}',
+                        status="ok",
+                    )
+                    earlier.run_hook(
+                        "post_tool_call",
+                        tool_name="skill_manage",
+                        args=rejected,
+                        status="error",
+                    )
+
+                newest = ReviewHost(
+                    plugin,
+                    Path(tmp),
+                    session_id="session-newest",
+                    pre_llm_call=pre_llm_call,
+                )
+                skill = newest.skill_file("demo")
+                skill.parent.mkdir(parents=True)
+                skill.write_text("old text", encoding="utf-8")
+                right = {"operations": [patch_operation("demo", "new text", "old text")]}
+                self.assertEqual(newest.call("skill_view", {"name": "demo"}), "ok")
+                self.assertEqual(newest.call("skill_manage", rejected), "error")
+                self.assertEqual(newest.call("skill_manage", right), "blocked")
+                self.assertEqual(newest.call("skill_view", {"name": "demo"}), "ok")
+                self.assertEqual(newest.call("skill_manage", right), "ok")
+                self.assertEqual(newest.call("skill_manage", right), "blocked")
+
+    def test_a_review_that_stays_active_keeps_its_limit_among_many_others(self):
         plugin = load_plugin()
         gate = sys.modules["hermes_learn_policy.gate"]
-        original = {"session_id": "session-original", "turn_id": "turn-original"}
-        args = {"action": "patch", "name": "demo", "old_string": "a", "new_string": "b"}
-        with patch.object(gate, "current_write_origin", return_value="background_review"):
-            plugin.pre_llm_call(platform="telegram", **original)
-            plugin.post_tool_call(
-                tool_name="skill_manage", args=args, status="error", **original
-            )
-            for index in range(gate._STATE_LIMIT + 1):
-                ids = {
-                    "session_id": f"session-pressure-{index}",
-                    "turn_id": f"turn-pressure-{index}",
-                }
-                plugin.pre_llm_call(platform="telegram", **ids)
-                plugin.post_tool_call(
-                    tool_name="skill_manage", args=args, status="error", **ids
-                )
-            blocked = plugin.pre_tool_call("skill_manage", args, **original)
+        args = {"operations": [patch_operation("demo")]}
+        active = start_review(plugin, "turn-active")
+        idle = start_review(plugin, "turn-idle")
+        for ids in (active, idle):
+            reject_skill_write(plugin, ids, args)
+        for index in range(gate._STATE_LIMIT * 2):
+            reject_skill_write(plugin, start_review(plugin, f"turn-{index}"), args)
+            if index % 100 == 0:
+                plugin.pre_tool_call("skills_list", {}, **active)
+
+        blocked = plugin.pre_tool_call("skill_manage", args, **active)
         self.assertEqual(blocked["action"], "block")
-        self.assertIn("fresh turn", blocked["message"])
+        self.assertIn("rejected skill file", blocked["message"])
+        self.assertNotIn((idle["session_id"], idle["turn_id"]), gate._TURNS)
+
+    def test_a_new_user_turn_does_not_reset_a_running_review(self):
+        plugin = load_plugin()
+        args = {"operations": [patch_operation("demo")]}
+        review = start_review(plugin, "turn-review")
+        reject_skill_write(plugin, review, args)
+        user = {"session_id": review["session_id"], "turn_id": "turn-user"}
+        plugin.pre_llm_call(platform="telegram", **user)
+        self.assertEqual(
+            plugin.pre_tool_call("skill_manage", args, **review)["action"], "block"
+        )
+        self.assertIsNone(plugin.pre_tool_call("skill_manage", args, **user))
 
     def test_retry_state_is_bounded_and_never_retains_argument_content(self):
         plugin = load_plugin()
         gate = sys.modules["hermes_learn_policy.gate"]
-        with gate._STATE_LOCK:
-            gate._RECOVERY.clear()
-            gate._READ_RECEIPTS.clear()
-            gate._LANES.clear()
-
         sensitive = "do-not-store-this-value"
         for index in range(gate._STATE_LIMIT + 20):
             ids = {"session_id": f"session-{index}", "turn_id": f"turn-{index}"}
@@ -652,11 +1068,14 @@ Original body.
                 **ids,
             )
 
+        for index in range(gate._STATE_LIMIT + 20):
+            read_skill_file(plugin, ids, sensitive, f"references/{index}.md")
+
         with gate._STATE_LOCK:
-            self.assertLessEqual(len(gate._RECOVERY), gate._STATE_LIMIT)
-            self.assertLessEqual(len(gate._READ_RECEIPTS), gate._STATE_LIMIT)
-            self.assertLessEqual(len(gate._LANES), gate._STATE_LIMIT)
-            state_repr = repr((gate._RECOVERY, gate._READ_RECEIPTS, gate._LANES))
+            self.assertEqual(len(gate._TURNS), gate._STATE_LIMIT)
+            last = gate._TURNS[(ids["session_id"], ids["turn_id"])]
+            self.assertEqual(len(last["reads"]), gate._STATE_LIMIT)
+            state_repr = repr(gate._TURNS)
         self.assertNotIn(sensitive, state_repr)
 
     def test_preserves_every_native_skill_manage_capability(self):
@@ -750,7 +1169,6 @@ Original body.
         for attribute in (
             "_get_file_mutation_targets",
             "_get_current_write_origin",
-            "_mark_background_review_skill_read",
             "_resolve_file_path_for_task",
         ):
             with self.subTest(attribute=attribute), patch.object(compat, attribute, None):

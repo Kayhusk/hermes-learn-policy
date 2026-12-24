@@ -9,7 +9,22 @@ permissions:
 
 jobs:
   verify:
+    name: Hermes ${{ matrix.hermes }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - hermes: "0.21.0"
+            tag: v2026.8.31
+            python: "3.11"
+          - hermes: "0.21.1"
+            tag: v2026.9.7
+            python: "3.11"
+          # Hermes 1.1.0 installs its dependencies only on Python 3.14.
+          - hermes: "1.1.0"
+            tag: v1.1.0
+            python: "3.14"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -17,13 +32,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: NousResearch/hermes-agent
-          ref: 245e48008fa814b3251f50755eb656bd9fb86cb1
+          ref: refs/tags/${{ matrix.tag }}
           path: hermes-host
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python }}
       - name: Install tested Hermes host
-        run: python -m pip install -e hermes-host
+        run: python -m pip install -e hermes-host pyyaml
+      - name: Confirm the tests will use the installed Hermes
+        working-directory: plugin
+        run: python -c "import hermes_constants; print(hermes_constants.__file__)"
       - name: Run plugin tests
         working-directory: plugin
         run: python -m unittest -v test_plugin.py
@@ -34,6 +52,8 @@ jobs:
         working-directory: plugin
         run: hermes plugins doctor . --ci
       - name: Check Hermes compatibility paths
+        # Of the tested releases, only 0.21.1 has this command.
+        if: matrix.hermes == '0.21.1'
         working-directory: plugin
         run: hermes plugins compat .
       - name: Check the diff

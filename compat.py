@@ -6,17 +6,20 @@ try:
     from agent.tool_dispatch_helpers import (
         _extract_file_mutation_targets as _get_file_mutation_targets,
     )
-    from tools.file_tools import _resolve_path_for_task as _resolve_file_path_for_task
+    try:
+        from tools.builtin.files.tool import (
+            _resolve_path_for_task as _resolve_file_path_for_task,
+        )
+    except ImportError:  # Hermes 1.0.2 and earlier
+        from tools.file_tools import (
+            _resolve_path_for_task as _resolve_file_path_for_task,
+        )
     from tools.skill_provenance import (
         get_current_write_origin as _get_current_write_origin,
-    )
-    from tools.skill_manager_guards import (
-        mark_background_review_skill_read as _mark_background_review_skill_read,
     )
 except ImportError as exc:
     _get_file_mutation_targets = None
     _get_current_write_origin = None
-    _mark_background_review_skill_read = None
     _resolve_file_path_for_task = None
     _REQUIRED_IMPORT_ERROR = exc
 else:
@@ -33,7 +36,6 @@ def ensure_compatible():
         for adapter in (
             _get_file_mutation_targets,
             _get_current_write_origin,
-            _mark_background_review_skill_read,
             _resolve_file_path_for_task,
         )
     ):
@@ -59,10 +61,3 @@ def resolve_native_file_path(path, task_id=""):
     ensure_compatible()
     assert _resolve_file_path_for_task is not None
     return Path(_resolve_file_path_for_task(str(path), str(task_id or "default")))
-
-
-def mark_native_background_review_skill_read(path):
-    """Restore one confirmed skill read in the current Hermes tool context."""
-    ensure_compatible()
-    assert _mark_background_review_skill_read is not None
-    _mark_background_review_skill_read(Path(path))
