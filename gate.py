@@ -24,6 +24,8 @@ _READ_RECEIPTS = {}
 _LANES = {}
 _VIEW_GENERATION = 0
 _STATE_SATURATED = False
+# A rejected create cannot be retried: there is no file to read again.
+_RETRY_ACTIONS = {"edit", "patch", "delete", "write_file", "remove_file"}
 _CURATOR_READ_COMMANDS = {
     "df",
     "du",
@@ -138,31 +140,54 @@ def _turn_key(session_id, turn_id):
     return (str(session_id), str(turn_id))
 
 
-def _owner_digest(args):
-    return _digest(args.get("name")) if isinstance(args, dict) else _digest("")
+def _parse_json(value):
+    """Decode JSON text; return any other value unchanged."""
+    if not isinstance(value, str):
+        return value
+    try:
+        return json.loads(value)
+    except (ValueError, RecursionError):
+        return value
 
 
-def _target_label(args):
-    if not isinstance(args, dict):
+def _operations(args):
+    """The entries of an `operations` call, or None for the older flat call.
+
+    Some models send the list, or an entry, as JSON text. Hermes may decode it
+    only after this hook has run, so decode it here as well.
+    """
+    operations = _parse_json(args.get("operations"))
+    if operations is None:
         return None
-    action = str(args.get("action") or "")
-    if action not in {"edit", "patch", "delete", "write_file", "remove_file"}:
-        return None
-    return str(args.get("file_path") or "SKILL.md")
+    if not isinstance(operations, (list, tuple)):
+        operations = [operations]
+    return [_parse_json(operation) for operation in operations]
 
 
-def _receipt_key(session_id, turn_id, args):
-    turn = _turn_key(session_id, turn_id)
-    target = _target_label(args)
-    if turn is None or target is None:
-        return None
-    return (*turn, _owner_digest(args), _digest(target))
+def _file_key(name, file_path):
+    return (_digest(name), _digest(file_path or "SKILL.md"))
 
 
-def _recovery_target_digest(args):
-    if not isinstance(args, dict):
-        return _digest("SKILL.md")
-    return _digest(args.get("file_path") or "SKILL.md")
+def _skill_changes(args):
+    """The (action, file key) pairs a skill_manage call asks for.
+
+    The file key is None for an entry that is not a valid operation.
+    """
+    operations = _operations(args)
+    changes = []
+    for operation in [args] if operations is None else operations:
+        if not isinstance(operation, dict):
+            changes.append(("", None))
+            continue
+        action = str(operation.get("action") or "")
+        # Hermes writes SKILL.md for these, whatever file_path says.
+        whole_skill = action in {"create", "edit"} or (
+            action == "patch" and operation.get("content")
+        )
+        file_path = None if whole_skill else operation.get("file_path")
+        name = operation.get("name") or args.get("name")
+        changes.append((action, _file_key(name, file_path)))
+    return changes
 
 
 def _autonomous_lane(session_id, turn_id):
@@ -192,13 +217,10 @@ def _read_skill_file(args, result):
 
 def _remember_view(session_id, turn_id, args, result):
     global _VIEW_GENERATION
-    key = _receipt_key(session_id, turn_id, {
-        "action": "patch",
-        "name": args.get("name") if isinstance(args, dict) else "",
-        "file_path": args.get("file_path") if isinstance(args, dict) else None,
-    })
-    if key is None or not _read_skill_file(args, result):
+    turn = _turn_key(session_id, turn_id)
+    if turn is None or not _read_skill_file(args, result):
         return
+    key = (*turn, *_file_key(args.get("name"), args.get("file_path")))
     with _STATE_LOCK:
         _VIEW_GENERATION += 1
         _bounded_store_locked(_READ_RECEIPTS, key, _VIEW_GENERATION)
@@ -216,17 +238,33 @@ def _remember_rejection(session_id, turn_id, tool_name, args):
             return
         state = {
             "tool": str(tool_name),
-            "owner": _owner_digest(args) if tool_name == "skill_manage" else None,
-            "target": (
-                _recovery_target_digest(args)
+            "files": (
+                {file for _, file in _skill_changes(args) if file is not None}
                 if tool_name == "skill_manage"
-                else None
+                else set()
             ),
             "rejected_generation": _VIEW_GENERATION,
             "consumed": False,
             "closed": tool_name != "skill_manage",
         }
         _bounded_store_locked(_RECOVERY, turn, state)
+
+
+def _retry_allowed_locked(turn, recovery, args):
+    """Allow a retry only for rejected files that were all read again since."""
+    changes = _skill_changes(args)
+    return (
+        not recovery["closed"]
+        and not recovery["consumed"]
+        and recovery["tool"] == "skill_manage"
+        and bool(changes)
+        and all(
+            action in _RETRY_ACTIONS
+            and file in recovery["files"]
+            and _READ_RECEIPTS.get((*turn, *file), 0) > recovery["rejected_generation"]
+            for action, file in changes
+        )
+    )
 
 
 def post_tool_call(
@@ -368,21 +406,10 @@ def pre_tool_call(
         return None
 
     if tool_name == "skill_manage" and turn is not None:
-        receipt_key = _receipt_key(session_id, turn_id, args)
         with _STATE_LOCK:
-            receipt = _READ_RECEIPTS.get(receipt_key) if receipt_key is not None else None
             recovery = _RECOVERY.get(turn)
             if lane in {"background_review", "curator"} and recovery is not None:
-                allowed = (
-                    not recovery["closed"]
-                    and not recovery["consumed"]
-                    and recovery["tool"] == "skill_manage"
-                    and recovery["owner"] == _owner_digest(args)
-                    and recovery["target"] == _recovery_target_digest(args)
-                    and receipt is not None
-                    and receipt > recovery["rejected_generation"]
-                )
-                if not allowed:
+                if not _retry_allowed_locked(turn, recovery, args):
                     return {
                         "action": "block",
                         "message": (

@@ -441,6 +441,110 @@ class PluginContractTest(unittest.TestCase):
                     compat.resolve_native_file_path("x"), Path("/resolved/x")
                 )
 
+    def test_operations_retry_is_allowed_once_after_reading_the_file_again(self):
+        plugin = load_plugin()
+        retries = {
+            "list": [patch_operation("demo", "fixed")],
+            # Hermes parses a JSON-encoded list after the hook has run.
+            "json text": json.dumps([patch_operation("demo", "fixed")]),
+        }
+        for label, operations in retries.items():
+            with self.subTest(operations=label):
+                ids = start_review(plugin, f"turn-operations-{label}")
+                rejected = {"operations": [patch_operation("demo")]}
+                retry = {"operations": operations}
+                read_skill_file(plugin, ids, "demo")
+                self.assertIsNone(plugin.pre_tool_call("skill_manage", rejected, **ids))
+                reject_skill_write(plugin, ids, rejected)
+
+                blocked = plugin.pre_tool_call("skill_manage", retry, **ids)
+                self.assertEqual(blocked["action"], "block")
+
+                read_skill_file(plugin, ids, "demo")
+                self.assertIsNone(plugin.pre_tool_call("skill_manage", retry, **ids))
+                again = plugin.pre_tool_call("skill_manage", retry, **ids)
+                self.assertEqual(again["action"], "block")
+
+    def test_operations_retry_needs_every_file_it_changes_read_again(self):
+        plugin = load_plugin()
+        ids = start_review(plugin, "turn-operations-batch")
+        batch = {
+            "operations": [
+                patch_operation("demo"),
+                patch_operation("demo", file_path="references/api.md"),
+                patch_operation("index"),
+            ]
+        }
+        reject_skill_write(plugin, ids, batch)
+        read_skill_file(plugin, ids, "demo")
+        read_skill_file(plugin, ids, "index")
+        blocked = plugin.pre_tool_call("skill_manage", batch, **ids)
+        self.assertEqual(blocked["action"], "block")
+
+        read_skill_file(plugin, ids, "demo", "references/api.md")
+        self.assertIsNone(plugin.pre_tool_call("skill_manage", batch, **ids))
+
+    def test_operations_retry_cannot_add_or_switch_targets(self):
+        plugin = load_plugin()
+        ids = start_review(plugin, "turn-operations-switch")
+        rejected = patch_operation("demo", file_path="references/api.md")
+        reject_skill_write(plugin, ids, {"operations": [rejected]})
+        read_skill_file(plugin, ids, "demo")
+        read_skill_file(plugin, ids, "demo", "references/api.md")
+        read_skill_file(plugin, ids, "sibling")
+        for operations in (
+            [patch_operation("sibling")],
+            [patch_operation("demo")],
+            [rejected, patch_operation("sibling")],
+            [rejected, {"action": "create", "name": "new", "content": "x"}],
+            # A full rewrite changes SKILL.md whatever file_path says.
+            [
+                {
+                    "action": "patch",
+                    "name": "demo",
+                    "content": "x",
+                    "file_path": "references/api.md",
+                }
+            ],
+            [rejected, "not an operation"],
+            [],
+        ):
+            with self.subTest(operations=operations):
+                blocked = plugin.pre_tool_call(
+                    "skill_manage", {"operations": operations}, **ids
+                )
+                self.assertEqual(blocked["action"], "block")
+        self.assertIsNone(
+            plugin.pre_tool_call("skill_manage", {"operations": [rejected]}, **ids)
+        )
+
+    def test_unchanged_reread_counts_as_a_read_in_both_call_shapes(self):
+        plugin = load_plugin()
+        for label, args in (
+            ("flat", patch_operation("demo")),
+            ("operations", {"operations": [patch_operation("demo")]}),
+        ):
+            with self.subTest(shape=label):
+                ids = start_review(plugin, f"turn-unchanged-{label}")
+                reject_skill_write(plugin, ids, args)
+                # Hermes 0.21.0 to 0.21.3 answer a repeat view of an unchanged file this way.
+                plugin.post_tool_call(
+                    tool_name="skill_view",
+                    args={"name": "demo"},
+                    result=json.dumps(
+                        {
+                            "success": True,
+                            "status": "unchanged",
+                            "name": "demo",
+                            "file": "SKILL.md",
+                            "content_returned": False,
+                        }
+                    ),
+                    status="ok",
+                    **ids,
+                )
+                self.assertIsNone(plugin.pre_tool_call("skill_manage", args, **ids))
+
     def test_review_retry_allowance_is_consumed_atomically(self):
         plugin = load_plugin()
         gate = sys.modules["hermes_learn_policy.gate"]
