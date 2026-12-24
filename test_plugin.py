@@ -677,6 +677,23 @@ class PluginContractTest(unittest.TestCase):
                     self.assertIsNotNone(blocked)
                     self.assertEqual(blocked["action"], "block")
 
+    def test_private_key_check_knows_the_common_key_headers(self):
+        plugin = load_plugin()
+        for kind in (
+            "PRIVATE KEY",
+            "RSA PRIVATE KEY",
+            "OPENSSH PRIVATE KEY",
+            "ENCRYPTED PRIVATE KEY",
+            "PGP PRIVATE KEY BLOCK",
+        ):
+            with self.subTest(kind=kind):
+                args = {"operations": [{"action": "add", "content": f"-----BEGIN {kind}-----"}]}
+                result = plugin.pre_tool_call("memory", args, home="/tmp")
+                self.assertIsNotNone(result)
+                self.assertIn("private-key", result["message"])
+        public = {"action": "add", "content": "-----BEGIN PGP PUBLIC KEY BLOCK-----"}
+        self.assertIsNone(plugin.pre_tool_call("memory", public, home="/tmp"))
+
     def test_review_retry_allowance_is_consumed_atomically(self):
         plugin = load_plugin()
         gate = sys.modules["hermes_learn_policy.gate"]

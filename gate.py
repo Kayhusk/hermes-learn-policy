@@ -16,7 +16,7 @@ from .compat import (
     resolve_native_file_path,
 )
 
-PRIVATE_KEY_RE = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
+PRIVATE_KEY_RE = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")
 # Text to find in a file or entry. It is not saved, so removing a key still works.
 _SEARCH_FIELDS = {"old_string", "old_text"}
 _STATE_LIMIT = 256
