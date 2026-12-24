@@ -50,7 +50,7 @@ Version `0.8.5` loads on Hermes Agent `0.21.0` through `1.1.0`. Not everything r
 | Retry rule for the automatic review and Curator | `0.21.0` through `1.1.0` |
 | Private-key check and direct-edit block | `0.21.0` through `1.1.0` |
 
-From `0.21.2`, Hermes does not call `pre_llm_call` for the automatic review, so the plugin cannot add guidance there. This table comes from reading the Hermes source. I have not run a real review on these releases.
+From `0.21.2`, Hermes does not call `pre_llm_call` for the automatic review, so the plugin cannot add guidance there. This table comes from reading the Hermes source, and holds for plugins running inside Hermes, the default. I did not check `plugins.isolation: host`. I have not run a real review on these releases.
 
 CI runs the tests on three of those releases: `0.21.0` (tag `v2026.8.31`), `0.21.1` (tag `v2026.9.7`), and `1.1.0` (tag `v1.1.0`). For the other 30 stable releases in that range, I checked in the source that the Hermes functions `compat.py` imports are there, but did not run them.
 
