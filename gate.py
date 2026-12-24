@@ -182,8 +182,8 @@ def _skill_changes(args):
             changes.append(("", None))
             continue
         action = str(operation.get("action") or "")
-        # Hermes writes SKILL.md for these, whatever file_path says.
-        whole_skill = action in {"create", "edit"} or (
+        # These use SKILL.md as their file, whatever file_path says.
+        whole_skill = action in {"create", "edit", "delete"} or (
             action == "patch" and operation.get("content")
         )
         file_path = None if whole_skill else operation.get("file_path")
@@ -238,13 +238,11 @@ def _remember_rejection(session_id, turn_id, tool_name, args):
         if turn in _RECOVERY:
             _RECOVERY[turn]["closed"] = True
             return
+        changes = _skill_changes(args) if tool_name == "skill_manage" else []
         state = {
             "tool": str(tool_name),
-            "files": (
-                {file for _, file in _skill_changes(args) if file is not None}
-                if tool_name == "skill_manage"
-                else set()
-            ),
+            "files": {file for _, file in changes if file is not None},
+            "deletes": {file for action, file in changes if action == "delete"},
             "rejected_generation": _VIEW_GENERATION,
             "consumed": False,
             "closed": tool_name != "skill_manage",
@@ -262,7 +260,8 @@ def _retry_allowed_locked(turn, recovery, args):
         and bool(changes)
         and all(
             action in _RETRY_ACTIONS
-            and file in recovery["files"]
+            # A delete removes every file, so only a rejected delete allows one.
+            and file in recovery["deletes" if action == "delete" else "files"]
             and _READ_RECEIPTS.get((*turn, *file), 0) > recovery["rejected_generation"]
             for action, file in changes
         )

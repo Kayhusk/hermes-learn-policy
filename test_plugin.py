@@ -167,14 +167,69 @@ def read_skill_file(plugin, ids, name, file_path=None):
     )
 
 
-def patch_operation(name, new_string="b", **extra):
+def patch_operation(name, new_string="b", old_string="a", **extra):
     return {
         "action": "patch",
         "name": name,
-        "old_string": "a",
+        "old_string": old_string,
         "new_string": new_string,
         **extra,
     }
+
+
+class ReviewHost:
+    """Imitate how Hermes runs the tool calls of one automatic review."""
+
+    def __init__(self, plugin, home):
+        self.home = home
+        self.hooks = {}
+        self.ids = {"session_id": "session-host", "turn_id": "turn-host"}
+        plugin.register(types.SimpleNamespace(register_hook=self.hooks.__setitem__))
+        gate = sys.modules["hermes_learn_policy.gate"]
+        with patch.object(
+            gate, "current_write_origin", return_value="background_review"
+        ):
+            self.run_hook("pre_llm_call", platform="telegram")
+
+    def run_hook(self, name, **payload):
+        # Hermes runs hooks in a copied context, so context variables set there are lost.
+        return contextvars.copy_context().run(
+            self.hooks[name], **payload, **self.ids, telemetry_schema_version=1
+        )
+
+    def call(self, tool_name, args):
+        decision = self.run_hook("pre_tool_call", tool_name=tool_name, args=args)
+        if decision and decision["action"] == "block":
+            result, status = {"error": decision["message"]}, "blocked"
+        else:
+            result = getattr(self, tool_name)(args)
+            status = "error" if result.get("error") else "ok"
+        self.run_hook(
+            "post_tool_call",
+            tool_name=tool_name,
+            args=args,
+            result=json.dumps(result),
+            status=status,
+        )
+        return status
+
+    def skill_file(self, name):
+        return self.home / "skills" / name / "SKILL.md"
+
+    def skill_view(self, args):
+        path = self.skill_file(args["name"])
+        content = path.read_text(encoding="utf-8")
+        return {"success": True, "name": args["name"], "content": content}
+
+    def skill_manage(self, args):
+        for operation in args.get("operations") or [args]:
+            path = self.skill_file(operation["name"])
+            content = path.read_text(encoding="utf-8")
+            if operation["old_string"] not in content:
+                return {"success": False, "error": "old_string not found"}
+            content = content.replace(operation["old_string"], operation["new_string"])
+            path.write_text(content, encoding="utf-8")
+        return {"success": True}
 
 
 class PluginContractTest(unittest.TestCase):
@@ -573,6 +628,36 @@ class PluginContractTest(unittest.TestCase):
                             else:
                                 self.assertIsNotNone(result)
                                 self.assertIn("private-key", result["message"])
+
+    def test_delete_is_a_retry_only_for_a_rejected_delete_of_that_skill(self):
+        plugin = load_plugin()
+        delete = {"action": "delete", "name": "demo", "absorbed_into": "other"}
+        support = "references/api.md"
+        shapes = {"flat": lambda op: op, "operations": lambda op: {"operations": [op]}}
+        for label, shape in shapes.items():
+            for rejected, retry, allowed in (
+                (patch_operation("demo"), delete, False),
+                (
+                    patch_operation("demo", file_path=support),
+                    dict(delete, file_path=support),
+                    False,
+                ),
+                ({"action": "delete", "name": "demo"}, delete, True),
+                ({"action": "delete", "name": "other"}, delete, False),
+            ):
+                with self.subTest(shape=label, rejected=rejected):
+                    ids = start_review(plugin, "turn-delete")
+                    reject_skill_write(plugin, ids, shape(rejected))
+                    read_skill_file(plugin, ids, "demo")
+                    read_skill_file(plugin, ids, "demo", support)
+                    result = plugin.pre_tool_call("skill_manage", shape(retry), **ids)
+                    if allowed:
+                        self.assertIsNone(result)
+                    else:
+                        self.assertIsNotNone(result)
+                        self.assertEqual(result["action"], "block")
+                with sys.modules["hermes_learn_policy.gate"]._STATE_LOCK:
+                    sys.modules["hermes_learn_policy.gate"]._RECOVERY.clear()
 
     def test_review_retry_allowance_is_consumed_atomically(self):
         plugin = load_plugin()
