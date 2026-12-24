@@ -10,11 +10,12 @@
 |---|---|---|
 | Select learning guidance for the current work type | Hermes Learn Policy | Current model request |
 | Allow or block selected tool calls | Hermes Learn Policy, enforced by Hermes | Current tool call |
-| Record exact skill reads and autonomous retry state | Hermes Learn Policy | Current process and turn |
+| Record exact skill reads and autonomous retry state | Hermes Learn Policy | Current process, until a newer turn starts in the same session |
 | Save USER and MEMORY facts | Hermes `memory` | Durable |
 | Read skill files | Hermes `skill_view` | Current tool result |
 | Update skill files | Hermes `skill_manage` | Durable |
-| Validate paths and content, lock files, record history, and roll back writes | Hermes | Durable operation |
+| Validate and save skills, with history and rollback; file locking from Hermes 0.21.4 | Hermes | Durable operation |
+| Validate, lock, and save memory; no history or rollback | Hermes | Durable operation |
 
 ## Hooks
 
@@ -26,23 +27,24 @@ Hermes identifies the work as foreground, automatic review, or Curator maintenan
 
 Before selected tools run, the hook checks:
 
-- direct edits to learning files;
-- obvious private-key text in proposed learning;
-- Curator terminal commands;
-- autonomous retry ownership and target;
-- a confirmed read of the skill file being updated.
+- `write_file` and `patch` edits to learning files;
+- obvious private-key text in any field of a `memory` or `skill_manage` call, except the text it only searches for (`old_string` and `old_text`);
+- Curator terminal commands, if Curator has a terminal;
+- after a rejected autonomous skill write, whether a retry changes only the rejected files and each was read again.
 
-For a matching skill update, the plugin restores Hermes's native skill-read marker in the current tool context. Hermes then applies its normal checks. Other calls either continue unchanged or receive a specific `learning-policy` block reason.
+A call either continues unchanged or receives a specific `learning-policy` block reason. Hermes then applies its normal checks to the calls that continue.
+
+Hermes tells models to send changes as a list of `operations`, and still accepts the older format with one change in top-level fields. The plugin applies the same checks to both.
 
 ### `post_tool_call`
 
-After a selected tool finishes, the hook records a successful read of one exact skill file. During autonomous work, it also records the first rejected memory or skill write. It does not alter the tool result.
+After a selected tool finishes, the hook records a successful read of one exact skill file. During autonomous work, it also records the first memory or skill write that Hermes returns as an error. Calls the plugin blocks are not recorded. The hook does not alter the tool result.
 
-## Skill-read bridge
+## Skill reads
 
-Hermes records background skill reads in a Python `ContextVar`. A later tool call may run in another execution context and miss that marker even after `skill_view` succeeds.
+Hermes has its own rule that an autonomous edit needs a fresh read of the skill file, and keeps its own read marks for it. The plugin does not change those marks. It records reads only as evidence for the retry rule below.
 
-The plugin records the resolved path from the successful read result. When the matching write begins, it restores Hermes's marker in that tool context. Hermes still performs the update through `skill_manage` and applies every native check.
+Before Hermes 0.21.4, Curator did not share its read marks between tool calls, so Hermes could refuse a Curator edit even after `skill_view` succeeded. The plugin does not work around this. Hermes 0.21.4 fixed it.
 
 The plugin does not store skill text or call a private Hermes writer.
 
@@ -50,45 +52,46 @@ The plugin does not store skill text or call a private Hermes writer.
 
 Automatic review and Curator may retry one rejected skill write:
 
-1. Hermes rejects the write.
-2. The same skill owner and exact file must be read again.
+1. Hermes returns the write as an error.
+2. Every file the retry will change must be read again with `skill_view`, under the same skill name and file path.
 3. One matching retry may continue.
-4. Success or another rejection closes learning writes for that review.
+4. After that retry, whether it succeeds or fails, learning writes are closed for that review.
 
-Changing the owner or file does not create another attempt. A rejected memory write closes learning writes immediately. Foreground user-directed learning does not use this retry limit.
+A retry may change fewer files than the rejected call, but not a different skill or file. A rejected `create` cannot be retried as a `create`, because there is no file to read again.
+
+A memory write that Hermes returns as an error closes learning writes for that review immediately. Foreground user-directed learning does not use this retry limit.
 
 ## Short-lived state
 
 The plugin keeps three maps keyed by session and turn:
 
 - current work type;
-- confirmed skill reads;
+- successful skill reads;
 - rejected writes and retry use.
 
-Each map holds at most 256 entries. A new turn removes older entries from the same session but never evicts active work from another session. If the maps are full, automatic learning stops until a fresh turn frees capacity.
+Each map holds at most 256 entries. A new turn removes the session's other entries. That includes a review still running in the same session, which then loses its retry limit. A new turn never removes another session's entries. If the maps are full, automatic learning stops until a fresh turn frees capacity.
 
-The maps store lane names, owner and target hashes, and resolved file paths. They do not store prompts, memory text, skill text, full tool requests, credentials, or durable records.
+The maps store session and turn ids, lane names, hashes of skill names and file paths, and read order. They do not store prompts, memory text, skill text, full tool requests, credentials, or durable records.
 
 ## Hermes dependencies
 
 `gate.py` uses Hermes's public `get_hermes_home()` function so checks follow the active profile, including profiles served by a shared gateway.
 
-`compat.py` keeps four version-dependent Hermes adapters in one module:
+`compat.py` keeps three version-dependent Hermes adapters in one module:
 
 | Hermes contract | Use |
 |---|---|
 | Current write origin | Select foreground or automatic-review guidance |
-| File mutation targets | Detect direct edits to learning files |
+| File mutation targets | Detect `write_file` and `patch` edits to learning files |
 | Native file-path resolution | Check the file Hermes would change |
-| Background skill-read marker | Restore one confirmed read in the current tool context |
 
-The plugin checks all four contracts before registering. If any contract is unavailable, registration fails. The compatibility module does not import private learning writers, deleters, validators, or rollback functions.
+The plugin checks all three contracts before registering. If any contract is unavailable, registration fails. The compatibility module does not import private learning writers, deleters, validators, or rollback functions.
 
 ## Limits
 
 - The plugin is not a sandbox. It runs with the current user's permissions.
 - It checks model-requested tool calls, not every internal or manual file write.
 - Learning guidance reduces unsupported USER facts but cannot prove the origin of every paraphrased statement. Natural-use testing still matters.
-- Curator terminal access uses a fixed list of read-only commands. Git commands are excluded because Git configuration and hooks can execute other programs.
+- If Curator has a terminal, its access uses a fixed list of read-only commands. Git commands are excluded because Git configuration and hooks can execute other programs.
 
 Installation, verification, and removal instructions are in the main [README](../README.md).
