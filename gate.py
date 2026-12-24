@@ -13,7 +13,6 @@ from hermes_constants import get_hermes_home
 from .compat import (
     current_write_origin,
     file_mutation_targets,
-    mark_native_background_review_skill_read,
     resolve_native_file_path,
 )
 
@@ -175,30 +174,20 @@ def _autonomous_lane(session_id, turn_id):
     return lane in {"background_review", "curator"}
 
 
-def _parse_skill_view_result(args, result):
+def _read_skill_file(args, result):
+    """Whether a skill_view result confirms a read of the requested file."""
     if not isinstance(args, dict):
-        return None
+        return False
     try:
         payload = json.loads(result) if isinstance(result, str) else result
     except Exception:
-        return None
+        return False
     if not isinstance(payload, dict) or payload.get("success") is not True:
-        return None
+        return False
     if str(payload.get("name") or "") != str(args.get("name") or ""):
-        return None
-    expected = str(args.get("file_path") or "SKILL.md")
-    if args.get("file_path") and str(payload.get("file") or "") != expected:
-        return None
-    path = payload.get("_source_path")
-    if path is None and expected == "SKILL.md":
-        skill_dir = payload.get("skill_dir")
-        if isinstance(skill_dir, str) and Path(skill_dir).is_absolute():
-            path = str(Path(skill_dir) / "SKILL.md")
-        elif isinstance(payload.get("path"), str) and Path(payload["path"]).is_absolute():
-            path = payload["path"]
-    if not isinstance(path, str) or not Path(path).is_absolute():
-        return None
-    return Path(path).resolve()
+        return False
+    requested = args.get("file_path")
+    return not requested or str(payload.get("file") or "") == str(requested)
 
 
 def _remember_view(session_id, turn_id, args, result):
@@ -208,12 +197,11 @@ def _remember_view(session_id, turn_id, args, result):
         "name": args.get("name") if isinstance(args, dict) else "",
         "file_path": args.get("file_path") if isinstance(args, dict) else None,
     })
-    path = _parse_skill_view_result(args, result)
-    if key is None or path is None:
+    if key is None or not _read_skill_file(args, result):
         return
     with _STATE_LOCK:
         _VIEW_GENERATION += 1
-        _bounded_store_locked(_READ_RECEIPTS, key, (_VIEW_GENERATION, path))
+        _bounded_store_locked(_READ_RECEIPTS, key, _VIEW_GENERATION)
 
 
 def _remember_rejection(session_id, turn_id, tool_name, args):
@@ -379,7 +367,6 @@ def pre_tool_call(
     if tool_name not in {"skill_manage", "memory", "write_file", "patch"}:
         return None
 
-    receipt_path = None
     if tool_name == "skill_manage" and turn is not None:
         receipt_key = _receipt_key(session_id, turn_id, args)
         with _STATE_LOCK:
@@ -393,7 +380,7 @@ def pre_tool_call(
                     and recovery["owner"] == _owner_digest(args)
                     and recovery["target"] == _recovery_target_digest(args)
                     and receipt is not None
-                    and receipt[0] > recovery["rejected_generation"]
+                    and receipt > recovery["rejected_generation"]
                 )
                 if not allowed:
                     return {
@@ -405,7 +392,6 @@ def pre_tool_call(
                     }
                 recovery["consumed"] = True
                 recovery["closed"] = True
-            receipt_path = receipt[1] if receipt is not None else None
     elif tool_name == "memory" and turn is not None:
         with _STATE_LOCK:
             recovery = _RECOVERY.get(turn)
@@ -418,8 +404,6 @@ def pre_tool_call(
                     ),
                 }
 
-    if receipt_path is not None and lane in {"background_review", "curator"}:
-        mark_native_background_review_skill_read(receipt_path)
     try:
         return _pre_decision(
             tool_name,

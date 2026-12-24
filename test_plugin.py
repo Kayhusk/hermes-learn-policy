@@ -34,6 +34,26 @@ def stand_in_mutation_targets(tool_name, args):
     return [args["path"]] if args.get("path") else []
 
 
+def operations_schema(*text_fields):
+    fields = {name: {"type": "string"} for name in text_fields}
+    fields["action"] = {"type": "string", "enum": ["patch"]}
+    items = {"type": "object", "properties": fields}
+    return {
+        "parameters": {"properties": {"operations": {"type": "array", "items": items}}}
+    }
+
+
+def operation_text_fields(schema):
+    """Free-text fields Hermes advertises for one entry of `operations`."""
+    items = schema["parameters"]["properties"]["operations"]["items"]
+    return {
+        name
+        for shape in items.get("anyOf", [items])
+        for name, field in shape["properties"].items()
+        if field.get("type") == "string" and "enum" not in field
+    }
+
+
 def install_hermes_stand_ins():
     """Provide the few Hermes names the tests use when Hermes is not installed.
 
@@ -71,8 +91,20 @@ def install_hermes_stand_ins():
             "tools.skill_provenance", get_current_write_origin=lambda: "foreground"
         ),
         stand_in(
-            "tools.skill_manager_guards",
-            mark_background_review_skill_read=lambda path: None,
+            "tools.skill_manager_tool",
+            SKILL_MANAGE_SCHEMA=operations_schema(
+                "name",
+                "content",
+                "category",
+                "old_string",
+                "new_string",
+                "file_path",
+                "file_content",
+            ),
+        ),
+        stand_in(
+            "tools.memory_tool",
+            MEMORY_SCHEMA=operations_schema("content", "new_text", "old_text"),
         ),
         stand_in(
             "tools.terminal_tool",
@@ -100,6 +132,49 @@ def load_plugin():
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def start_review(plugin, turn_id):
+    ids = {"session_id": f"session-{turn_id}", "turn_id": turn_id}
+    gate = sys.modules["hermes_learn_policy.gate"]
+    with patch.object(gate, "current_write_origin", return_value="background_review"):
+        plugin.pre_llm_call(platform="telegram", **ids)
+    return ids
+
+
+def reject_skill_write(plugin, ids, args):
+    plugin.post_tool_call(
+        tool_name="skill_manage",
+        args=args,
+        result='{"success": false, "error": "native rejection"}',
+        status="error",
+        **ids,
+    )
+
+
+def read_skill_file(plugin, ids, name, file_path=None):
+    args = {"name": name}
+    result = {"success": True, "name": name, "_source_path": f"/tmp/{name}/SKILL.md"}
+    if file_path:
+        args["file_path"] = result["file"] = file_path
+        result["_source_path"] = f"/tmp/{name}/{file_path}"
+    plugin.post_tool_call(
+        tool_name="skill_view",
+        args=args,
+        result=json.dumps(result),
+        status="ok",
+        **ids,
+    )
+
+
+def patch_operation(name, new_string="b", **extra):
+    return {
+        "action": "patch",
+        "name": name,
+        "old_string": "a",
+        "new_string": new_string,
+        **extra,
+    }
 
 
 class PluginContractTest(unittest.TestCase):
@@ -272,17 +347,27 @@ class PluginContractTest(unittest.TestCase):
         self.assertEqual(blocked["action"], "block")
         self.assertIn("exact file", blocked["message"])
 
-    def test_exact_post_rejection_view_bridges_one_retry_then_closes_review(self):
+    def test_exact_post_rejection_view_allows_one_retry_then_closes_review(self):
         plugin = load_plugin()
         gate = sys.modules["hermes_learn_policy.gate"]
         args = {"action": "patch", "name": "demo", "old_string": "a", "new_string": "b"}
         ids = {"session_id": "session-view", "turn_id": "turn-view"}
         target = "/tmp/learn-policy-demo/SKILL.md"
-        marked = []
         with patch.object(gate, "current_write_origin", return_value="background_review"):
             plugin.pre_llm_call(platform="telegram", **ids)
         plugin.post_tool_call(
             tool_name="skill_manage", args=args, status="error", **ids
+        )
+        self.assertEqual(
+            plugin.pre_tool_call("skill_manage", args, **ids)["action"], "block"
+        )
+
+        plugin.post_tool_call(
+            tool_name="skill_view",
+            args={"name": "demo"},
+            result=json.dumps({"success": False, "error": "missing"}),
+            status="ok",
+            **ids,
         )
         self.assertEqual(
             plugin.pre_tool_call("skill_manage", args, **ids)["action"], "block"
@@ -306,11 +391,7 @@ class PluginContractTest(unittest.TestCase):
             status="ok",
             **ids,
         )
-        with patch.object(
-            gate, "mark_native_background_review_skill_read", side_effect=marked.append
-        ):
-            self.assertIsNone(plugin.pre_tool_call("skill_manage", args, **ids))
-        self.assertEqual(marked, [Path(target)])
+        self.assertIsNone(plugin.pre_tool_call("skill_manage", args, **ids))
         plugin.post_tool_call(tool_name="skill_manage", args=args, status="ok", **ids)
         self.assertEqual(
             plugin.pre_tool_call("skill_manage", args, **ids)["action"], "block"
@@ -322,186 +403,37 @@ class PluginContractTest(unittest.TestCase):
             "block",
         )
 
-    def test_read_bridge_marks_each_matching_call_only_for_exact_successful_target(self):
-        plugin = load_plugin()
-        gate = sys.modules["hermes_learn_policy.gate"]
-        args = {
-            "action": "patch",
-            "name": "demo",
-            "file_path": "references/check.md",
-            "old_string": "a",
-            "new_string": "b",
+    def test_loads_on_every_released_hermes_module_layout(self):
+        def resolver(path, task_id="default"):
+            return Path("/resolved") / path
+
+        has_resolver = {"_resolve_path_for_task": resolver}
+        # None makes the import fail, as it does where the module does not exist.
+        layouts = {
+            "0.21.0": {
+                "tools.file_tools": stand_in("tools.file_tools", **has_resolver),
+                "tools.skill_manager_guards": None,
+                "tools.builtin.files.tool": None,
+            },
+            "0.21.1 to 1.0.2": {
+                "tools.file_tools": stand_in("tools.file_tools", **has_resolver),
+                "tools.builtin.files.tool": None,
+            },
         }
-        ids = {"session_id": "session-bridge", "turn_id": "turn-bridge"}
-        target = "/tmp/learn-policy-demo/references/check.md"
-        with patch.object(gate, "current_write_origin", return_value="background_review"):
-            plugin.pre_llm_call(platform="telegram", **ids)
-        plugin.post_tool_call(
-            tool_name="skill_view",
-            args={"name": "demo", "file_path": "references/check.md"},
-            result=json.dumps(
-                {"success": True, "name": "demo", "file": "references/check.md", "_source_path": target}
-            ),
-            status="ok",
-            **ids,
-        )
-        marked = []
-        with patch.object(
-            gate, "mark_native_background_review_skill_read", side_effect=marked.append
-        ):
-            self.assertIsNone(plugin.pre_tool_call("skill_manage", args, **ids))
-            self.assertIsNone(plugin.pre_tool_call("skill_manage", args, **ids))
-            self.assertIsNone(
-                plugin.pre_tool_call(
-                    "skill_manage", dict(args, file_path="references/other.md"), **ids
+        for release, modules in layouts.items():
+            with self.subTest(release=release), patch.dict(sys.modules, modules):
+                plugin = load_plugin()
+                hooks = {}
+                plugin.register(
+                    types.SimpleNamespace(register_hook=hooks.__setitem__)
                 )
-            )
-        self.assertEqual(marked, [Path(target), Path(target)])
-
-        bad = {"session_id": "session-bad", "turn_id": "turn-bad"}
-        with patch.object(gate, "current_write_origin", return_value="background_review"):
-            plugin.pre_llm_call(platform="telegram", **bad)
-        plugin.post_tool_call(
-            tool_name="skill_view",
-            args={"name": "demo", "file_path": "references/check.md"},
-            result=json.dumps({"success": False, "error": "missing"}),
-            status="ok",
-            **bad,
-        )
-        marked.clear()
-        with patch.object(
-            gate, "mark_native_background_review_skill_read", side_effect=marked.append
-        ):
-            self.assertIsNone(plugin.pre_tool_call("skill_manage", args, **bad))
-        self.assertEqual(marked, [])
-
-    def test_read_bridge_accepts_native_main_skill_result_shape(self):
-        plugin = load_plugin()
-        gate = sys.modules["hermes_learn_policy.gate"]
-        ids = {"session_id": "session-shape", "turn_id": "turn-shape"}
-        args = {"action": "patch", "name": "demo", "old_string": "a", "new_string": "b"}
-        skill_dir = "/tmp/native-shape/demo"
-        with patch.object(gate, "current_write_origin", return_value="background_review"):
-            plugin.pre_llm_call(platform="telegram", **ids)
-        plugin.post_tool_call(
-            tool_name="skill_view",
-            args={"name": "demo"},
-            result=json.dumps(
-                {
-                    "success": True,
-                    "name": "demo",
-                    "path": "software-development/demo/SKILL.md",
-                    "skill_dir": skill_dir,
-                }
-            ),
-            status="ok",
-            **ids,
-        )
-        marked = []
-        with patch.object(
-            gate, "mark_native_background_review_skill_read", side_effect=marked.append
-        ):
-            self.assertIsNone(plugin.pre_tool_call("skill_manage", args, **ids))
-        self.assertEqual(marked, [Path(skill_dir) / "SKILL.md"])
-
-    @unittest.skipUnless(REAL_HERMES, "needs an installed Hermes")
-    def test_bridge_replays_receipt_into_native_background_context(self):
-        plugin = load_plugin()
-        from tools.skill_manager_guards import (
-            _background_review_has_read,
-            _reset_background_review_read_marks,
-        )
-        from tools.skill_provenance import (
-            BACKGROUND_REVIEW,
-            reset_current_write_origin,
-            set_current_write_origin,
-        )
-
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "demo" / "SKILL.md"
-            target.parent.mkdir()
-            target.write_text("demo", encoding="utf-8")
-            ids = {"session_id": "session-native", "turn_id": "turn-native"}
-            args = {
-                "action": "patch",
-                "name": "demo",
-                "old_string": "a",
-                "new_string": "b",
-            }
-            token = set_current_write_origin(BACKGROUND_REVIEW)
-            try:
-                _reset_background_review_read_marks()
-                plugin.pre_llm_call(platform="telegram", **ids)
-                plugin.post_tool_call(
-                    tool_name="skill_view",
-                    args={"name": "demo"},
-                    result=json.dumps(
-                        {"success": True, "name": "demo", "path": str(target)}
-                    ),
-                    status="ok",
-                    **ids,
+                self.assertEqual(
+                    set(hooks), {"pre_llm_call", "pre_tool_call", "post_tool_call"}
                 )
-                self.assertIsNone(plugin.pre_tool_call("skill_manage", args, **ids))
-                self.assertTrue(_background_review_has_read(target))
-            finally:
-                _reset_background_review_read_marks()
-                reset_current_write_origin(token)
-
-    @unittest.skipUnless(REAL_HERMES, "needs an installed Hermes")
-    def test_bridge_allows_real_native_background_patch_after_worker_mark_loss(self):
-        plugin = load_plugin()
-        from tools.skill_manager_guards import _reset_background_review_read_marks
-        from tools.skill_manager_tool import skill_manage
-        from tools.skill_provenance import (
-            BACKGROUND_REVIEW,
-            reset_current_write_origin,
-            set_current_write_origin,
-        )
-
-        content = """---
-name: bridge-demo
-description: Use when testing the native read bridge.
----
-
-# Bridge demo
-
-Original body.
-"""
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(
-            os.environ, {"HERMES_HOME": tmp}
-        ):
-            token = set_current_write_origin(BACKGROUND_REVIEW)
-            try:
-                created = json.loads(
-                    skill_manage(action="create", name="bridge-demo", content=content)
+                compat = sys.modules["hermes_learn_policy.compat"]
+                self.assertEqual(
+                    compat.resolve_native_file_path("x"), Path("/resolved/x")
                 )
-                self.assertTrue(created["success"], created)
-                target = Path(tmp) / "skills" / "bridge-demo" / "SKILL.md"
-                _reset_background_review_read_marks()
-                ids = {"session_id": "session-real", "turn_id": "turn-real"}
-                plugin.pre_llm_call(platform="telegram", **ids)
-                plugin.post_tool_call(
-                    tool_name="skill_view",
-                    args={"name": "bridge-demo"},
-                    result=json.dumps(
-                        {"success": True, "name": "bridge-demo", "path": str(target)}
-                    ),
-                    status="ok",
-                    **ids,
-                )
-                args = {
-                    "action": "patch",
-                    "name": "bridge-demo",
-                    "old_string": "Original body.",
-                    "new_string": "Updated body.",
-                }
-                self.assertIsNone(plugin.pre_tool_call("skill_manage", args, **ids))
-                patched = json.loads(skill_manage(**args))
-                self.assertTrue(patched["success"], patched)
-                self.assertIn("Updated body.", target.read_text(encoding="utf-8"))
-            finally:
-                _reset_background_review_read_marks()
-                reset_current_write_origin(token)
 
     def test_review_retry_allowance_is_consumed_atomically(self):
         plugin = load_plugin()
@@ -525,14 +457,13 @@ Original body.
             **ids,
         )
 
-        with patch.object(gate, "mark_native_background_review_skill_read"):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-                results = list(
-                    executor.map(
-                        lambda _: plugin.pre_tool_call("skill_manage", args, **ids),
-                        range(2),
-                    )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(
+                executor.map(
+                    lambda _: plugin.pre_tool_call("skill_manage", args, **ids),
+                    range(2),
                 )
+            )
 
         self.assertEqual(sum(result is None for result in results), 1)
         blocked = [result for result in results if result is not None]
@@ -825,7 +756,6 @@ Original body.
         for attribute in (
             "_get_file_mutation_targets",
             "_get_current_write_origin",
-            "_mark_background_review_skill_read",
             "_resolve_file_path_for_task",
         ):
             with self.subTest(attribute=attribute), patch.object(compat, attribute, None):
