@@ -6,7 +6,14 @@ try:
     from agent.tool_dispatch_helpers import (
         _extract_file_mutation_targets as _get_file_mutation_targets,
     )
-    from tools.file_tools import _resolve_path_for_task as _resolve_file_path_for_task
+    try:
+        from tools.builtin.files.tool import (
+            _resolve_path_for_task as _resolve_file_path_for_task,
+        )
+    except ImportError:  # Hermes 1.0.2 and earlier
+        from tools.file_tools import (
+            _resolve_path_for_task as _resolve_file_path_for_task,
+        )
     from tools.skill_provenance import (
         get_current_write_origin as _get_current_write_origin,
     )

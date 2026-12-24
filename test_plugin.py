@@ -419,6 +419,12 @@ class PluginContractTest(unittest.TestCase):
                 "tools.file_tools": stand_in("tools.file_tools", **has_resolver),
                 "tools.builtin.files.tool": None,
             },
+            "1.0.3 to 1.1.0, without the forwarded old name": {
+                "tools.file_tools": None,
+                "tools.builtin.files.tool": stand_in(
+                    "tools.builtin.files.tool", **has_resolver
+                ),
+            },
         }
         for release, modules in layouts.items():
             with self.subTest(release=release), patch.dict(sys.modules, modules):
