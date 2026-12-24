@@ -41,7 +41,7 @@ See the [technical architecture](docs/architecture.md) for the runtime flow, ret
 
 ## Install from source
 
-Version `0.8.5` works with Hermes Agent `0.21.0` through `1.1.0`. CI runs the tests on three of those releases: `0.21.0` (tag `v2026.8.31`), `0.21.1` (tag `v2026.9.7`), and `1.1.0` (tag `v1.1.0`). For the stable releases in between, I checked in the source that the Hermes functions the plugin needs are there.
+Version `0.8.5` works with Hermes Agent `0.21.0` through `1.1.0`. CI runs the tests on three of those releases: `0.21.0` (tag `v2026.8.31`), `0.21.1` (tag `v2026.9.7`), and `1.1.0` (tag `v1.1.0`). For the other 30 stable releases in that range, I checked in the source that the Hermes functions `compat.py` imports are there, but did not run them.
 
 I use the version in the Hermes release name. The `pyproject.toml` in the Hermes repository can lag behind it: at tag `v1.1.0` it still says `1.0.6`.
 

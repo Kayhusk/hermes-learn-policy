@@ -1,8 +1,23 @@
 # Architecture
 
-![Hermes Learn Policy runtime architecture](architecture.png)
+```mermaid
+flowchart TD
+    lane["Work type: foreground, automatic review, or Curator"]
+    lane --> guidance["pre_llm_call adds guidance for this model request"]
+    guidance --> model["The model decides"]
+    model -->|"no write"| done["Nothing is saved"]
+    model -->|"write_file or patch"| check["pre_tool_call checks the call"]
+    model -->|"memory or skill_manage"| check
+    check -->|"edit to a learning file, private key, or retry not allowed"| blocked["Blocked with a learning-policy reason"]
+    check -->|"allowed"| tool["Hermes runs its own checks and the tool"]
+    tool -->|"accepted"| saved["Hermes saves the change"]
+    tool -->|"error during autonomous work"| rejected["post_tool_call records the rejected write"]
+    rejected -->|"memory"| closed["Learning writes are closed for this review"]
+    rejected -->|"skill_manage"| read["skill_view reads each file again, and post_tool_call records it"]
+    read -->|"one retry"| check
+```
 
-[Open the full-size HTML diagram](architecture.html).
+The diagram leaves out the Curator terminal check. An [HTML version](architecture.html) shows the same parts by layer.
 
 ## Responsibilities
 
@@ -57,7 +72,7 @@ Automatic review and Curator may retry one rejected skill write:
 3. One matching retry may continue.
 4. After that retry, whether it succeeds or fails, learning writes are closed for that review.
 
-A retry may change fewer files than the rejected call, but not a different skill or file. A rejected `create` cannot be retried as a `create`, because there is no file to read again.
+A retry may change fewer files than the rejected call, but not a different skill or file. A `delete` removes the whole skill, so it is allowed as a retry only when the rejected call was a `delete` of the same skill. A rejected `create` cannot be retried as a `create`, because there is no file to read again.
 
 A memory write that Hermes returns as an error closes learning writes for that review immediately. Foreground user-directed learning does not use this retry limit.
 
