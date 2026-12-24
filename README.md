@@ -4,19 +4,18 @@
   <img src="assets/logo-mark.svg" width="112" alt="Hermes Learn Policy logo">
 </p>
 
-Hermes Learn Policy governs when a Hermes agent may save USER facts, MEMORY facts, or skills. It adds learning guidance before model calls and checks learning-related tool calls before Hermes runs them. Hermes remains the only component that writes lasting learning files.
+Hermes Learn Policy guides when a Hermes agent should save USER facts, MEMORY facts, or skills, and blocks some unsafe attempts. It adds learning guidance before model calls and checks learning-related tool calls before Hermes runs them. The plugin never writes learning files itself.
 
 ## What it does
 
 - Selects different guidance for foreground work, automatic learning review, and Curator maintenance.
-- Requires USER facts from autonomous reviews to be supported by a real user message or an independently verified source.
-- Carries a confirmed skill read into the matching background update.
-- Allows one same-file skill retry after a rejected autonomous write.
-- Blocks direct edits to USER, MEMORY, and skill files when the native learning tools should own the change.
-- Rejects obvious private-key text in proposed learning.
-- Limits Curator terminal use to approved read-only commands.
+- Tells autonomous reviews to save a USER fact only when a real user message or an independently verified source supports it. This is guidance, not a check.
+- Allows one retry after Hermes rejects an autonomous skill write, only for the same files and only after each one is read again.
+- Blocks `write_file` and `patch` edits to USER, MEMORY, and the profile's skill files. It does not check terminal commands outside Curator.
+- Rejects obvious private-key text in `memory` and `skill_manage` calls.
+- Limits Curator to read-only terminal commands if it has a terminal. The Hermes releases I checked do not give it one.
 
-Hermes continues to own validation, locking, persistence, history, and rollback.
+Hermes validates and saves every change made through its learning tools. Skills have a history you can roll back, on by default. Memory does not. Hermes locks memory files while it changes them, and skills from version 0.21.4.
 
 ## Profile isolation
 
@@ -32,9 +31,9 @@ The plugin registers three Hermes hooks and no model-callable tools:
 |---|---|
 | `pre_llm_call` | Adds the guidance for the current work type |
 | `pre_tool_call` | Allows the proposed call or blocks it with a specific reason |
-| `post_tool_call` | Records a successful skill read or rejected learning write for the current turn |
+| `post_tool_call` | Records a successful skill read, or a learning write that Hermes returned as an error during autonomous work |
 
-The model may choose not to save anything. When it proposes a write, Hermes's built-in `memory` and `skill_manage` tools make the final decision and perform the change.
+The model may choose not to save anything. When it proposes a write that the plugin does not block, Hermes's built-in `memory` and `skill_manage` tools make the final decision and perform the change.
 
 Hook guidance applies only to the current model request. It does not alter the stored user message, earlier conversation, or Hermes system prompt.
 
@@ -42,7 +41,11 @@ See the [technical architecture](docs/architecture.md) for the runtime flow, ret
 
 ## Install from source
 
-Version `0.8.4` has been tested with Hermes Agent `0.21.0`. Install a reviewed commit rather than the moving `main` branch:
+Version `0.8.5` works with Hermes Agent `0.21.0` through `1.1.0`. CI runs the tests on three of those releases: `0.21.0` (tag `v2026.8.31`), `0.21.1` (tag `v2026.9.7`), and `1.1.0` (tag `v1.1.0`). For the stable releases in between, I checked in the source that the Hermes functions the plugin needs are there.
+
+I use the version in the Hermes release name. The `pyproject.toml` in the Hermes repository can lag behind it: at tag `v1.1.0` it still says `1.0.6`.
+
+Version `0.8.4` does not load on Hermes `0.21.0`. Install a reviewed commit rather than the moving `main` branch:
 
 ```bash
 hermes plugins install Kayhusk/hermes-learn-policy \
@@ -65,7 +68,7 @@ hermes plugins list
 hermes plugins doctor hermes-learn-policy --ci
 ```
 
-Plugin Doctor should report version `0.8.4`, no tools, and the three hooks listed above.
+Plugin Doctor should report version `0.8.5`, no tools, and the three hooks listed above.
 
 From a source checkout, run:
 
@@ -73,9 +76,10 @@ From a source checkout, run:
 python3 -m unittest -v test_plugin.py
 python3 -m py_compile __init__.py compat.py gate.py test_plugin.py
 hermes plugins doctor . --ci
-hermes plugins compat .
 git diff --check
 ```
+
+The tests need PyYAML. Without Hermes installed they run against small stand-ins for the Hermes modules, so run them where Hermes is installed to check a real version. On Hermes `0.21.1` through `0.21.5`, also run `hermes plugins compat .`; other releases do not have that command.
 
 Run the source checks after changing the plugin or updating Hermes. The plugin refuses to register when a required Hermes contract is unavailable.
 

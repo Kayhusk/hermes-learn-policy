@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## 0.8.5
+
+What 0.8.4 got wrong:
+
+- It did not load on Hermes 0.21.0, the version its README named. It imported a module that first shipped in Hermes 0.21.1. CI missed this because it ran on a Hermes development commit.
+- It did not fully understand `operations`, the format Hermes tells models to use for skill edits. After one rejected skill write, it blocked every retry in that review, even after the right file was read again.
+- Its private-key check did not cover every field of a skill edit.
+- Its documentation claimed more than the plugin and Hermes do.
+
+What changed:
+
+- The plugin works with Hermes 0.21.0 through 1.1.0, and CI runs on the released 0.21.0, 0.21.1, and 1.1.0.
+- The retry rule works for `operations` calls as well as the older format. It covers every file in the call.
+- The private-key check reads every field that can be saved, in both formats.
+- Removed the skill-read restore. Automatic review never needed it, and it did not fix Curator on the older Hermes versions where the problem existed, unless the hook timeout was turned off.
+- The file path resolver is imported from its current Hermes module.
+- The README and architecture documents now say only what the plugin does, and that memory has no history or rollback in Hermes.
+
 ## 0.8.4
 
 - Updated the background-review read marker to its current Hermes module.

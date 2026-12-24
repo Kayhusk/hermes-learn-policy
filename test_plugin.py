@@ -178,9 +178,9 @@ def patch_operation(name, new_string="b", **extra):
 
 
 class PluginContractTest(unittest.TestCase):
-    def test_manifest_declares_v084_dynamic_hooks(self):
+    def test_manifest_declares_v085_dynamic_hooks(self):
         manifest = yaml.safe_load((ROOT / "plugin.yaml").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "0.8.4")
+        self.assertEqual(manifest["version"], "0.8.5")
         self.assertEqual(manifest["author"], "Edward Anthony Escudero Bowie")
         self.assertEqual(manifest["license"], "MIT")
         self.assertEqual(manifest.get("manifest_version", 1), 1)

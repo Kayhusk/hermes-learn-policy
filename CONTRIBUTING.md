@@ -14,8 +14,9 @@ Hermes Learn Policy depends on version-specific Hermes contracts. Changes must k
 python3 -m unittest -v test_plugin.py
 python3 -m py_compile __init__.py compat.py gate.py test_plugin.py
 hermes plugins doctor . --ci
-hermes plugins compat .
 git diff --check
 ```
+
+CI runs the tests against the released Hermes versions named in the README. It also runs `hermes plugins compat .` on Hermes `0.21.1`; later releases dropped that command after `0.21.5`.
 
 The plugin must fail registration when a required Hermes contract is unavailable. Do not replace that check with a partial fallback that changes policy behavior.
