@@ -694,6 +694,39 @@ class PluginContractTest(unittest.TestCase):
         public = {"action": "add", "content": "-----BEGIN PGP PUBLIC KEY BLOCK-----"}
         self.assertIsNone(plugin.pre_tool_call("memory", public, home="/tmp"))
 
+    def test_rejected_write_new_read_and_retry_from_end_to_end(self):
+        """Run a whole review through the registered hooks, in both call formats.
+
+        ReviewHost copies the order Hermes uses for a tool call: pre_tool_call in
+        a copied context, then the tool, then post_tool_call with a status taken
+        from the result. Its two tools are small imitations.
+
+        This does not prove that Hermes itself calls the hooks this way, reports
+        these results or accepts the retry. No Hermes agent, tool or hook
+        dispatcher runs here, even where Hermes is installed.
+        """
+        shapes = {"flat": lambda op: op, "operations": lambda op: {"operations": [op]}}
+        for label, shape in shapes.items():
+            with self.subTest(shape=label), tempfile.TemporaryDirectory() as tmp:
+                host = ReviewHost(load_plugin(), Path(tmp))
+                skill = Path(tmp) / "skills" / "demo" / "SKILL.md"
+                skill.parent.mkdir(parents=True)
+                skill.write_text("old text", encoding="utf-8")
+                wrong = shape(patch_operation("demo", "new text", old_string="missing"))
+                right = shape(patch_operation("demo", "new text", old_string="old text"))
+
+                self.assertEqual(host.call("skill_view", {"name": "demo"}), "ok")
+                self.assertEqual(host.call("skill_manage", wrong), "error")
+                self.assertEqual(host.call("skill_manage", right), "blocked")
+                self.assertEqual(skill.read_text(encoding="utf-8"), "old text")
+
+                self.assertEqual(host.call("skill_view", {"name": "demo"}), "ok")
+                self.assertEqual(host.call("skill_manage", right), "ok")
+                self.assertEqual(skill.read_text(encoding="utf-8"), "new text")
+
+                self.assertEqual(host.call("skill_view", {"name": "demo"}), "ok")
+                self.assertEqual(host.call("skill_manage", right), "blocked")
+
     def test_review_retry_allowance_is_consumed_atomically(self):
         plugin = load_plugin()
         gate = sys.modules["hermes_learn_policy.gate"]
