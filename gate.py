@@ -26,6 +26,7 @@ _READ_RECEIPTS = {}
 _LANES = {}
 _VIEW_GENERATION = 0
 _STATE_SATURATED = False
+_AUTONOMOUS_LANES = {"background_review", "curator"}
 # A rejected create cannot be retried: there is no file to read again.
 _RETRY_ACTIONS = {"edit", "patch", "delete", "write_file", "remove_file"}
 _CURATOR_READ_COMMANDS = {
@@ -194,13 +195,19 @@ def _skill_changes(args):
     return changes
 
 
-def _autonomous_lane(session_id, turn_id):
-    turn = _turn_key(session_id, turn_id)
+def _turn_lane(turn):
+    """The kind of work a turn does, or None when it is not known.
+
+    From 0.21.2, Hermes does not call pre_llm_call for an automatic review, so
+    no lane is recorded for it. Its write origin still identifies it.
+    """
     if turn is None:
-        return False
+        return None
     with _STATE_LOCK:
         lane = _LANES.get(turn)
-    return lane in {"background_review", "curator"}
+    if lane is None and current_write_origin() == "background_review":
+        return "background_review"
+    return lane
 
 
 def _read_skill_file(args, result):
@@ -231,10 +238,8 @@ def _remember_view(session_id, turn_id, args, result):
 
 
 def _remember_rejection(session_id, turn_id, tool_name, args):
-    if not _autonomous_lane(session_id, turn_id):
-        return
     turn = _turn_key(session_id, turn_id)
-    if turn is None:
+    if _turn_lane(turn) not in _AUTONOMOUS_LANES:
         return
     with _STATE_LOCK:
         if turn in _RECOVERY:
@@ -380,8 +385,8 @@ def pre_tool_call(
 ):
     args = args if isinstance(args, dict) else {}
     turn = _turn_key(session_id, turn_id)
+    lane = _turn_lane(turn)
     with _STATE_LOCK:
-        lane = _LANES.get(turn) if turn is not None else None
         saturated = _STATE_SATURATED
     if (
         saturated
@@ -411,7 +416,7 @@ def pre_tool_call(
     if tool_name == "skill_manage" and turn is not None:
         with _STATE_LOCK:
             recovery = _RECOVERY.get(turn)
-            if lane in {"background_review", "curator"} and recovery is not None:
+            if lane in _AUTONOMOUS_LANES and recovery is not None:
                 if not _retry_allowed_locked(turn, recovery, args):
                     return {
                         "action": "block",
@@ -425,7 +430,7 @@ def pre_tool_call(
     elif tool_name == "memory" and turn is not None:
         with _STATE_LOCK:
             recovery = _RECOVERY.get(turn)
-            if lane in {"background_review", "curator"} and recovery is not None:
+            if lane in _AUTONOMOUS_LANES and recovery is not None:
                 return {
                     "action": "block",
                     "message": (

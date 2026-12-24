@@ -2,6 +2,7 @@ import concurrent.futures
 import contextvars
 import importlib.util
 import inspect
+import itertools
 import json
 import os
 import re
@@ -60,6 +61,7 @@ def install_hermes_stand_ins():
     CI installs a released Hermes, so there the same tests run against the real modules.
     """
     home_override = contextvars.ContextVar("home_override", default=None)
+    write_origin = contextvars.ContextVar("write_origin", default="foreground")
     session_cwds = {}
 
     def get_hermes_home():
@@ -88,7 +90,10 @@ def install_hermes_stand_ins():
         ),
         stand_in("tools.file_tools", _resolve_path_for_task=resolve_path_for_task),
         stand_in(
-            "tools.skill_provenance", get_current_write_origin=lambda: "foreground"
+            "tools.skill_provenance",
+            get_current_write_origin=write_origin.get,
+            set_current_write_origin=write_origin.set,
+            reset_current_write_origin=write_origin.reset,
         ),
         stand_in(
             "tools.skill_manager_tool",
@@ -178,24 +183,35 @@ def patch_operation(name, new_string="b", old_string="a", **extra):
 
 
 class ReviewHost:
-    """Imitate how Hermes runs the tool calls of one automatic review."""
+    """Imitate how Hermes runs the tool calls of one turn.
 
-    def __init__(self, plugin, home):
+    Hermes 0.21.2 to 1.1.0 skip pre_llm_call in an automatic review. Every
+    release from 0.21.0 to 1.1.0 sets the write origin before that point.
+    """
+
+    def __init__(self, plugin, home, *, origin="background_review", pre_llm_call=True):
         self.home = home
+        self.origin = origin
         self.hooks = {}
         self.ids = {"session_id": "session-host", "turn_id": "turn-host"}
         plugin.register(types.SimpleNamespace(register_hook=self.hooks.__setitem__))
-        gate = sys.modules["hermes_learn_policy.gate"]
-        with patch.object(
-            gate, "current_write_origin", return_value="background_review"
-        ):
+        if pre_llm_call:
             self.run_hook("pre_llm_call", platform="telegram")
 
     def run_hook(self, name, **payload):
-        # Hermes runs hooks in a copied context, so context variables set there are lost.
-        return contextvars.copy_context().run(
-            self.hooks[name], **payload, **self.ids, telemetry_schema_version=1
+        from tools.skill_provenance import (
+            reset_current_write_origin,
+            set_current_write_origin,
         )
+
+        token = set_current_write_origin(self.origin)
+        try:
+            # Hermes runs hooks in a copied context, so variables set there are lost.
+            return contextvars.copy_context().run(
+                self.hooks[name], **payload, **self.ids, telemetry_schema_version=1
+            )
+        finally:
+            reset_current_write_origin(token)
 
     def call(self, tool_name, args):
         decision = self.run_hook("pre_tool_call", tool_name=tool_name, args=args)
@@ -706,9 +722,15 @@ class PluginContractTest(unittest.TestCase):
         dispatcher runs here, even where Hermes is installed.
         """
         shapes = {"flat": lambda op: op, "operations": lambda op: {"operations": [op]}}
-        for label, shape in shapes.items():
-            with self.subTest(shape=label), tempfile.TemporaryDirectory() as tmp:
-                host = ReviewHost(load_plugin(), Path(tmp))
+        for label, pre_llm_call in itertools.product(shapes, (True, False)):
+            shape = shapes[label]
+            with (
+                self.subTest(shape=label, pre_llm_call=pre_llm_call),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                host = ReviewHost(
+                    load_plugin(), Path(tmp), pre_llm_call=pre_llm_call
+                )
                 skill = Path(tmp) / "skills" / "demo" / "SKILL.md"
                 skill.parent.mkdir(parents=True)
                 skill.write_text("old text", encoding="utf-8")
@@ -726,6 +748,43 @@ class PluginContractTest(unittest.TestCase):
 
                 self.assertEqual(host.call("skill_view", {"name": "demo"}), "ok")
                 self.assertEqual(host.call("skill_manage", right), "blocked")
+
+    def test_rejected_memory_write_closes_a_review_without_pre_llm_call(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = ReviewHost(load_plugin(), Path(tmp), pre_llm_call=False)
+            memory = {"target": "memory", "operations": [{"action": "add", "content": "x"}]}
+            host.run_hook(
+                "post_tool_call", tool_name="memory", args=memory, status="error"
+            )
+            skill = {"operations": [{"action": "create", "name": "new", "content": "x"}]}
+            for tool_name, args in (("memory", memory), ("skill_manage", skill)):
+                with self.subTest(tool=tool_name):
+                    blocked = host.run_hook(
+                        "pre_tool_call", tool_name=tool_name, args=args
+                    )
+                    self.assertIsNotNone(blocked)
+                    self.assertEqual(blocked["action"], "block")
+
+    def test_retry_limit_never_starts_outside_autonomous_work(self):
+        # "assistant_tool" is the origin Hermes sets for an ordinary turn.
+        for pre_llm_call in (True, False):
+            with (
+                self.subTest(pre_llm_call=pre_llm_call),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                host = ReviewHost(
+                    load_plugin(),
+                    Path(tmp),
+                    origin="assistant_tool",
+                    pre_llm_call=pre_llm_call,
+                )
+                args = {"operations": [patch_operation("demo")]}
+                host.run_hook(
+                    "post_tool_call", tool_name="skill_manage", args=args, status="error"
+                )
+                self.assertIsNone(
+                    host.run_hook("pre_tool_call", tool_name="skill_manage", args=args)
+                )
 
     def test_review_retry_allowance_is_consumed_atomically(self):
         plugin = load_plugin()
