@@ -545,6 +545,35 @@ class PluginContractTest(unittest.TestCase):
                 )
                 self.assertIsNone(plugin.pre_tool_call("skill_manage", args, **ids))
 
+    def test_private_key_check_covers_every_field_that_can_be_saved(self):
+        plugin = load_plugin()
+        from tools.memory_tool import MEMORY_SCHEMA
+        from tools.skill_manager_tool import SKILL_MANAGE_SCHEMA
+
+        private_key = "-----BEGIN " + "PRIVATE KEY-----"
+        fields = {
+            "skill_manage": operation_text_fields(SKILL_MANAGE_SCHEMA)
+            | {"content", "new_string", "file_content"},
+            "memory": operation_text_fields(MEMORY_SCHEMA) | {"content", "new_text"},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for tool_name, names in fields.items():
+                for field in sorted(names):
+                    operation = {"action": "patch", field: f"text\n{private_key}\n"}
+                    for shape, args in (
+                        ("flat", operation),
+                        ("operations", {"operations": [{"action": "patch"}, operation]}),
+                        ("json text", {"operations": json.dumps([operation])}),
+                    ):
+                        with self.subTest(tool=tool_name, field=field, shape=shape):
+                            result = plugin.pre_tool_call(tool_name, args, home=tmp)
+                            if field in {"old_string", "old_text"}:
+                                # Text to find is not saved, so a key can still be removed.
+                                self.assertIsNone(result)
+                            else:
+                                self.assertIsNotNone(result)
+                                self.assertIn("private-key", result["message"])
+
     def test_review_retry_allowance_is_consumed_atomically(self):
         plugin = load_plugin()
         gate = sys.modules["hermes_learn_policy.gate"]

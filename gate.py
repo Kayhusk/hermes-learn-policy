@@ -17,6 +17,8 @@ from .compat import (
 )
 
 PRIVATE_KEY_RE = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
+# Text to find in a file or entry. It is not saved, so removing a key still works.
+_SEARCH_FIELDS = {"old_string", "old_text"}
 _STATE_LIMIT = 256
 _STATE_LOCK = threading.Lock()
 _RECOVERY = {}
@@ -326,26 +328,26 @@ def _direct_owner(path, home, task_id=""):
     return None
 
 
-def _persisted_text(args):
-    values = [
-        value
-        for key in ("content", "new_text", "file_content", "new_string")
-        if isinstance((value := args.get(key)), str)
-    ]
-    for operation in args.get("operations") or []:
-        if not isinstance(operation, dict):
-            continue
-        values.extend(
-            value
-            for key in ("content", "new_text")
-            if isinstance((value := operation.get(key)), str)
-        )
-    return "\n".join(values)
+def _text_to_save(args):
+    """All text in a learning call except the text it only searches for."""
+    fields = {key: value for key, value in args.items() if key != "operations"}
+    values = []
+    for entry in (fields, *(_operations(args) or [])):
+        if isinstance(entry, dict):
+            values.extend(
+                value for key, value in entry.items() if key not in _SEARCH_FIELDS
+            )
+        else:
+            values.append(entry)
+    return "\n".join(
+        value if isinstance(value, str) else json.dumps(value, default=str)
+        for value in values
+    )
 
 
 def _pre_decision(tool_name, args, home, task_id=""):
     if tool_name in {"skill_manage", "memory"} and PRIVATE_KEY_RE.search(
-        _persisted_text(args)
+        _text_to_save(args)
     ):
         return {
             "action": "block",
