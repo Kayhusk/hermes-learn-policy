@@ -3,7 +3,7 @@
 ```mermaid
 flowchart TD
     lane["Work type: foreground, automatic review, or Curator"]
-    lane --> guidance["pre_llm_call adds guidance for this model request"]
+    lane --> guidance["pre_llm_call adds guidance for this model request (not for automatic review from Hermes 0.21.2)"]
     guidance --> model["The model decides"]
     model -->|"no write"| done["Nothing is saved"]
     model -->|"write_file or patch"| check["pre_tool_call checks the call"]
@@ -38,6 +38,8 @@ The diagram leaves out the Curator terminal check. An [HTML version](architectur
 
 Hermes identifies the work as foreground, automatic review, or Curator maintenance. The hook returns the matching learning guidance for the current model request.
 
+From 0.21.2 through 1.1.0, Hermes does not call this hook for an automatic review. That review gets no guidance from the plugin. The other two hooks still run there, and recognize the review by the write origin Hermes sets for it. Foreground work and Curator are not affected.
+
 ### `pre_tool_call`
 
 Before selected tools run, the hook checks:
@@ -58,6 +60,8 @@ After a selected tool finishes, the hook records a successful read of one exact 
 ## Skill reads
 
 Hermes has its own rule that an autonomous edit needs a fresh read of the skill file, and keeps its own read marks for it. The plugin does not change those marks. It records reads only as evidence for the retry rule below.
+
+Hermes 0.21.0 through 0.21.3 can answer a repeat read with "unchanged" instead of the text, and the plugin counts that as a read. It does not prove that the model still has the whole text: Hermes may have trimmed old tool results, if that setting is on, or shown only a preview of a very large file.
 
 Before Hermes 0.21.4, Curator did not share its read marks between tool calls, so Hermes could refuse a Curator edit even after `skill_view` succeeded. The plugin does not work around this. Hermes 0.21.4 fixed it.
 
@@ -84,7 +88,7 @@ The plugin keeps three maps keyed by session and turn:
 - successful skill reads;
 - rejected writes and retry use.
 
-Each map holds at most 256 entries. A new turn removes the session's other entries. That includes a review still running in the same session, which then loses its retry limit. A new turn never removes another session's entries. If the maps are full, automatic learning stops until a fresh turn frees capacity.
+Each map holds at most 256 entries. A new turn removes the session's other entries. That includes a review still running in the same session: the plugin forgets its earlier rejection, and the limit starts again with the next one. A new turn never removes another session's entries. If the maps are full, automatic learning stops until a fresh turn frees capacity.
 
 The maps store session and turn ids, lane names, hashes of skill names and file paths, and read order. They do not store prompts, memory text, skill text, full tool requests, credentials, or durable records.
 
@@ -96,7 +100,7 @@ The maps store session and turn ids, lane names, hashes of skill names and file 
 
 | Hermes contract | Use |
 |---|---|
-| Current write origin | Select foreground or automatic-review guidance |
+| Current write origin | Recognize an automatic review, for its guidance and retry rule |
 | File mutation targets | Detect `write_file` and `patch` edits to learning files |
 | Native file-path resolution | Check the file Hermes would change |
 
@@ -106,7 +110,7 @@ The plugin checks all three contracts before registering. If any contract is una
 
 - The plugin is not a sandbox. It runs with the current user's permissions.
 - It checks model-requested tool calls, not every internal or manual file write.
-- Learning guidance reduces unsupported USER facts but cannot prove the origin of every paraphrased statement. Natural-use testing still matters.
+- Learning guidance can reduce unsupported USER facts where Hermes delivers it, but cannot prove the origin of every paraphrased statement. Natural-use testing still matters.
 - If Curator has a terminal, its access uses a fixed list of read-only commands. Git commands are excluded because Git configuration and hooks can execute other programs.
 
 Installation, verification, and removal instructions are in the main [README](../README.md).

@@ -8,8 +8,8 @@ Hermes Learn Policy guides when a Hermes agent should save USER facts, MEMORY fa
 
 ## What it does
 
-- Selects different guidance for foreground work, automatic learning review, and Curator maintenance.
-- Tells autonomous reviews to save a USER fact only when a real user message or an independently verified source supports it. This is guidance, not a check.
+- Selects different guidance for foreground work, automatic learning review, and Curator maintenance. The automatic review gets it only on Hermes `0.21.0` and `0.21.1`.
+- On those two releases, tells the automatic review to save a USER fact only when a real user message or an independently verified source supports it. This is guidance, not a check.
 - Allows one retry after Hermes rejects an autonomous skill write, only for the same files and only after each one is read again.
 - Blocks `write_file` and `patch` edits to USER, MEMORY, and the profile's skill files. It does not check terminal commands outside Curator.
 - Rejects obvious private-key text in `memory` and `skill_manage` calls.
@@ -29,7 +29,7 @@ The plugin registers three Hermes hooks and no model-callable tools:
 
 | Hermes hook | Responsibility |
 |---|---|
-| `pre_llm_call` | Adds the guidance for the current work type |
+| `pre_llm_call` | Adds the guidance for the current work type, when Hermes calls it |
 | `pre_tool_call` | Allows the proposed call or blocks it with a specific reason |
 | `post_tool_call` | Records a successful skill read, or a learning write that Hermes returned as an error during autonomous work |
 
@@ -41,7 +41,18 @@ See the [technical architecture](docs/architecture.md) for the runtime flow, ret
 
 ## Install from source
 
-Version `0.8.5` works with Hermes Agent `0.21.0` through `1.1.0`. CI runs the tests on three of those releases: `0.21.0` (tag `v2026.8.31`), `0.21.1` (tag `v2026.9.7`), and `1.1.0` (tag `v1.1.0`). For the other 30 stable releases in that range, I checked in the source that the Hermes functions `compat.py` imports are there, but did not run them.
+Version `0.8.5` loads on Hermes Agent `0.21.0` through `1.1.0`. Not everything runs on every release:
+
+| Behavior | Hermes releases |
+|---|---|
+| Guidance for foreground work and Curator | `0.21.0` through `1.1.0` |
+| Guidance for the automatic review | `0.21.0` and `0.21.1` only |
+| Retry rule for the automatic review and Curator | `0.21.0` through `1.1.0` |
+| Private-key check and direct-edit block | `0.21.0` through `1.1.0` |
+
+From `0.21.2`, Hermes does not call `pre_llm_call` for the automatic review, so the plugin cannot add guidance there. This table comes from reading the Hermes source. I have not run a real review on these releases.
+
+CI runs the tests on three of those releases: `0.21.0` (tag `v2026.8.31`), `0.21.1` (tag `v2026.9.7`), and `1.1.0` (tag `v1.1.0`). For the other 30 stable releases in that range, I checked in the source that the Hermes functions `compat.py` imports are there, but did not run them.
 
 I use the version in the Hermes release name. The `pyproject.toml` in the Hermes repository can lag behind it: at tag `v1.1.0` it still says `1.0.6`.
 
