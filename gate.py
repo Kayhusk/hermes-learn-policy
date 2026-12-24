@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import threading
+from collections import OrderedDict
 from pathlib import Path
 
 from hermes_constants import get_hermes_home
@@ -21,12 +22,9 @@ PRIVATE_KEY_RE = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?--
 _SEARCH_FIELDS = {"old_string", "old_text"}
 _STATE_LIMIT = 256
 _STATE_LOCK = threading.Lock()
-_RECOVERY = {}
-_READ_RECEIPTS = {}
-_LANES = {}
+# Autonomous turns by (session id, turn id), the longest idle first.
+_TURNS = OrderedDict()
 _VIEW_GENERATION = 0
-_STATE_SATURATED = False
-_AUTONOMOUS_LANES = {"background_review", "curator"}
 # A rejected create cannot be retried: there is no file to read again.
 _RETRY_ACTIONS = {"edit", "patch", "delete", "write_file", "remove_file"}
 _CURATOR_READ_COMMANDS = {
@@ -88,36 +86,25 @@ Curator may change skills only.
 Keep Curator's native rules for ownership, pins, archive and delete operations, and provenance. Use terminal only for approved read-only inspection commands. Use `skill_manage` for every durable change."""
 
 
-def _purge_superseded_turns_locked(session_id, turn_id):
-    """Remove older turns from one session without evicting other active turns."""
-    global _STATE_SATURATED
-    session_id, turn_id = str(session_id), str(turn_id)
-    for mapping in (_LANES, _RECOVERY, _READ_RECEIPTS):
-        for key in tuple(mapping):
-            if key[0] == session_id and key[1] != turn_id:
-                mapping.pop(key, None)
-    _STATE_SATURATED = any(
-        len(mapping) >= _STATE_LIMIT
-        for mapping in (_LANES, _RECOVERY, _READ_RECEIPTS)
-    )
+def _turn_state_locked(turn, lane):
+    """Return the record of an autonomous turn, making room for a new one.
 
-
-def _bounded_store_locked(mapping, key, value):
-    global _STATE_SATURATED
-    if key not in mapping and len(mapping) >= _STATE_LIMIT:
-        _STATE_SATURATED = True
-        return False
-    mapping[key] = value
-    return True
+    None of the plugin's hooks reports the end of a turn, so the turn that has
+    been idle the longest makes room. Every tool call keeps its turn recent.
+    """
+    state = _TURNS.setdefault(turn, {"lane": lane, "reads": {}, "rejected": None})
+    _TURNS.move_to_end(turn)
+    while len(_TURNS) > _STATE_LIMIT:
+        _TURNS.popitem(last=False)
+    return state
 
 
 def _remember_lane(session_id, turn_id, lane):
-    if not session_id or not turn_id:
+    turn = _turn_key(session_id, turn_id)
+    if turn is None:
         return
-    key = (str(session_id), str(turn_id))
     with _STATE_LOCK:
-        _purge_superseded_turns_locked(*key)
-        _bounded_store_locked(_LANES, key, lane)
+        _turn_state_locked(turn, lane)
 
 
 def pre_llm_call(platform="", session_id="", turn_id="", **_):
@@ -128,7 +115,6 @@ def pre_llm_call(platform="", session_id="", turn_id="", **_):
         _remember_lane(session_id, turn_id, "background_review")
         guidance = BACKGROUND_GUIDANCE
     else:
-        _remember_lane(session_id, turn_id, "foreground")
         guidance = FOREGROUND_GUIDANCE
     return {"context": f"{LEARNING_QUALITY_GUIDANCE}\n\n{guidance}"}
 
@@ -196,7 +182,7 @@ def _skill_changes(args):
 
 
 def _turn_lane(turn):
-    """The kind of work a turn does, or None when it is not known.
+    """The kind of autonomous work a turn does, or None for any other turn.
 
     From 0.21.2, Hermes does not call pre_llm_call for an automatic review, so
     no lane is recorded for it. Its write origin still identifies it.
@@ -204,10 +190,12 @@ def _turn_lane(turn):
     if turn is None:
         return None
     with _STATE_LOCK:
-        lane = _LANES.get(turn)
-    if lane is None and current_write_origin() == "background_review":
+        if turn in _TURNS:
+            _TURNS.move_to_end(turn)
+            return _TURNS[turn]["lane"]
+    if current_write_origin() == "background_review":
         return "background_review"
-    return lane
+    return None
 
 
 def _read_skill_file(args, result):
@@ -229,24 +217,31 @@ def _read_skill_file(args, result):
 def _remember_view(session_id, turn_id, args, result):
     global _VIEW_GENERATION
     turn = _turn_key(session_id, turn_id)
-    if turn is None or not _read_skill_file(args, result):
+    lane = _turn_lane(turn)
+    if lane is None or not _read_skill_file(args, result):
         return
-    key = (*turn, *_file_key(args.get("name"), args.get("file_path")))
+    file = _file_key(args.get("name"), args.get("file_path"))
     with _STATE_LOCK:
         _VIEW_GENERATION += 1
-        _bounded_store_locked(_READ_RECEIPTS, key, _VIEW_GENERATION)
+        reads = _turn_state_locked(turn, lane)["reads"]
+        reads.pop(file, None)
+        reads[file] = _VIEW_GENERATION
+        if len(reads) > _STATE_LIMIT:
+            reads.pop(next(iter(reads)))
 
 
 def _remember_rejection(session_id, turn_id, tool_name, args):
     turn = _turn_key(session_id, turn_id)
-    if _turn_lane(turn) not in _AUTONOMOUS_LANES:
+    lane = _turn_lane(turn)
+    if lane is None:
         return
     with _STATE_LOCK:
-        if turn in _RECOVERY:
-            _RECOVERY[turn]["closed"] = True
+        state = _turn_state_locked(turn, lane)
+        if state["rejected"] is not None:
+            state["rejected"]["closed"] = True
             return
         changes = _skill_changes(args) if tool_name == "skill_manage" else []
-        state = {
+        state["rejected"] = {
             "tool": str(tool_name),
             "files": {file for _, file in changes if file is not None},
             "deletes": {file for action, file in changes if action == "delete"},
@@ -254,10 +249,9 @@ def _remember_rejection(session_id, turn_id, tool_name, args):
             "consumed": False,
             "closed": tool_name != "skill_manage",
         }
-        _bounded_store_locked(_RECOVERY, turn, state)
 
 
-def _retry_allowed_locked(turn, recovery, args):
+def _retry_allowed_locked(reads, recovery, args):
     """Allow a retry only for rejected files that were all read again since."""
     changes = _skill_changes(args)
     return (
@@ -269,7 +263,7 @@ def _retry_allowed_locked(turn, recovery, args):
             action in _RETRY_ACTIONS
             # A delete removes every file, so only a rejected delete allows one.
             and file in recovery["deletes" if action == "delete" else "files"]
-            and _READ_RECEIPTS.get((*turn, *file), 0) > recovery["rejected_generation"]
+            and reads.get(file, 0) > recovery["rejected_generation"]
             for action, file in changes
         )
     )
@@ -386,20 +380,6 @@ def pre_tool_call(
     args = args if isinstance(args, dict) else {}
     turn = _turn_key(session_id, turn_id)
     lane = _turn_lane(turn)
-    with _STATE_LOCK:
-        saturated = _STATE_SATURATED
-    if (
-        saturated
-        and current_write_origin() == "background_review"
-        and tool_name in {"skill_manage", "memory", "terminal"}
-    ):
-        return {
-            "action": "block",
-            "message": (
-                "learning-policy: autonomous learning state is full; "
-                "continue on a fresh turn"
-            ),
-        }
     if tool_name == "terminal" and lane == "curator":
         if not _curator_terminal_is_read_only(args.get("command")):
             return {
@@ -413,11 +393,20 @@ def pre_tool_call(
     if tool_name not in {"skill_manage", "memory", "write_file", "patch"}:
         return None
 
-    if tool_name == "skill_manage" and turn is not None:
+    if tool_name in {"skill_manage", "memory"}:
         with _STATE_LOCK:
-            recovery = _RECOVERY.get(turn)
-            if lane in _AUTONOMOUS_LANES and recovery is not None:
-                if not _retry_allowed_locked(turn, recovery, args):
+            state = _TURNS.get(turn)
+            recovery = state["rejected"] if state is not None else None
+            if recovery is not None and tool_name == "memory":
+                return {
+                    "action": "block",
+                    "message": (
+                        "learning-policy: a prior learning rejection closed "
+                        "writes for this review"
+                    ),
+                }
+            if recovery is not None:
+                if not _retry_allowed_locked(state["reads"], recovery, args):
                     return {
                         "action": "block",
                         "message": (
@@ -427,17 +416,6 @@ def pre_tool_call(
                     }
                 recovery["consumed"] = True
                 recovery["closed"] = True
-    elif tool_name == "memory" and turn is not None:
-        with _STATE_LOCK:
-            recovery = _RECOVERY.get(turn)
-            if lane in _AUTONOMOUS_LANES and recovery is not None:
-                return {
-                    "action": "block",
-                    "message": (
-                        "learning-policy: a prior learning rejection closed "
-                        "writes for this review"
-                    ),
-                }
 
     try:
         return _pre_decision(

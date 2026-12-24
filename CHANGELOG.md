@@ -11,6 +11,7 @@ What 0.8.4 got wrong:
 - Its private-key check did not cover every field of a skill edit, or PGP private key blocks.
 - After a rejected edit of one skill file, it could allow a delete of the whole skill as the retry.
 - On Hermes 0.21.2 and later, it gave the automatic review no guidance and never applied its retry rule there. Those releases do not call `pre_llm_call` for that review.
+- After 256 sessions in one Hermes process, it blocked automatic learning in every new session until Hermes restarted.
 - Its documentation claimed more than the plugin and Hermes do.
 
 What changed:
@@ -20,6 +21,7 @@ What changed:
 - The retry rule now also covers the automatic review on Hermes 0.21.2 through 1.1.0. The guidance for that review is still missing on those releases, and the README says so.
 - The private-key check reads every field that can be saved, in both formats, and knows PGP private key blocks.
 - A broken character in a skill name or path no longer stops the check with an error.
+- The plugin still keeps at most 256 records of automatic work, but a new one now replaces the one idle the longest, so learning never stops for lack of room. A new user turn no longer resets the retry limit of a review that is still running.
 - Removed the skill-read restore. Automatic review never needed it, and it did not fix Curator on the older Hermes versions where the problem existed, unless the hook timeout was turned off.
 - The file path resolver is imported from its current Hermes module.
 - The README and architecture documents now say only what the plugin does, and that memory has no history or rollback in Hermes.

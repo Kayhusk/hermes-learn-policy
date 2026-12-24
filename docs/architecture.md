@@ -25,7 +25,7 @@ The diagram leaves out the Curator terminal check. An [HTML version](architectur
 |---|---|---|
 | Select learning guidance for the current work type | Hermes Learn Policy | Current model request |
 | Allow or block selected tool calls | Hermes Learn Policy, enforced by Hermes | Current tool call |
-| Record exact skill reads and autonomous retry state | Hermes Learn Policy | Current process, until a newer turn starts in the same session |
+| Record exact skill reads and autonomous retry state | Hermes Learn Policy | Current process, for the 256 autonomous turns active most recently |
 | Save USER and MEMORY facts | Hermes `memory` | Durable |
 | Read skill files | Hermes `skill_view` | Current tool result |
 | Update skill files | Hermes `skill_manage` | Durable |
@@ -38,7 +38,7 @@ The diagram leaves out the Curator terminal check. An [HTML version](architectur
 
 Hermes identifies the work as foreground, automatic review, or Curator maintenance. The hook returns the matching learning guidance for the current model request.
 
-From 0.21.2 through 1.1.0, Hermes does not call this hook for an automatic review. That review gets no guidance from the plugin. The other two hooks still run there, and recognize the review by the write origin Hermes sets for it. Foreground work and Curator are not affected.
+From 0.21.2 through 1.1.0, Hermes does not call this hook for an automatic review. That review gets no guidance from the plugin. The other two hooks still run there, and recognize the review by the write origin Hermes sets for it. This holds for plugins running inside Hermes, the default. I did not check `plugins.isolation: host`. Foreground work and Curator are not affected.
 
 ### `pre_tool_call`
 
@@ -82,15 +82,15 @@ A memory write that Hermes returns as an error closes learning writes for that r
 
 ## Short-lived state
 
-The plugin keeps three maps keyed by session and turn:
+The plugin keeps one record for each automatic review or Curator turn, with:
 
-- current work type;
-- successful skill reads;
-- rejected writes and retry use.
+- the work type;
+- successful skill reads, at most 256;
+- the rejected write and retry use.
 
-Each map holds at most 256 entries. A new turn removes the session's other entries. That includes a review still running in the same session: the plugin forgets its earlier rejection, and the limit starts again with the next one. A new turn never removes another session's entries. If the maps are full, automatic learning stops until a fresh turn frees capacity.
+It keeps at most 256 of these records. When a new one needs room, the turn that has been idle the longest is dropped, whatever session it belongs to. If that turn was still running, its retry limit starts again with its next rejected write. Foreground turns are not recorded, and a new user turn does not change the record of a running review.
 
-The maps store session and turn ids, lane names, hashes of skill names and file paths, and read order. They do not store prompts, memory text, skill text, full tool requests, credentials, or durable records.
+The records store session and turn ids, lane names, hashes of skill names and file paths, and read order. They do not store prompts, memory text, skill text, full tool requests, credentials, or durable records.
 
 ## Hermes dependencies
 

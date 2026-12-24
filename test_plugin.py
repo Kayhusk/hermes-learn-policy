@@ -189,11 +189,19 @@ class ReviewHost:
     release from 0.21.0 to 1.1.0 sets the write origin before that point.
     """
 
-    def __init__(self, plugin, home, *, origin="background_review", pre_llm_call=True):
+    def __init__(
+        self,
+        plugin,
+        home,
+        *,
+        session_id="session-host",
+        origin="background_review",
+        pre_llm_call=True,
+    ):
         self.home = home
         self.origin = origin
         self.hooks = {}
-        self.ids = {"session_id": "session-host", "turn_id": "turn-host"}
+        self.ids = {"session_id": session_id, "turn_id": f"{session_id}:turn"}
         plugin.register(types.SimpleNamespace(register_hook=self.hooks.__setitem__))
         if pre_llm_call:
             self.run_hook("pre_llm_call", platform="telegram")
@@ -651,7 +659,7 @@ class PluginContractTest(unittest.TestCase):
         support = "references/api.md"
         shapes = {"flat": lambda op: op, "operations": lambda op: {"operations": [op]}}
         for label, shape in shapes.items():
-            for rejected, retry, allowed in (
+            for number, (rejected, retry, allowed) in enumerate((
                 (patch_operation("demo"), delete, False),
                 (
                     patch_operation("demo", file_path=support),
@@ -660,9 +668,9 @@ class PluginContractTest(unittest.TestCase):
                 ),
                 ({"action": "delete", "name": "demo"}, delete, True),
                 ({"action": "delete", "name": "other"}, delete, False),
-            ):
+            )):
                 with self.subTest(shape=label, rejected=rejected):
-                    ids = start_review(plugin, "turn-delete")
+                    ids = start_review(plugin, f"turn-delete-{label}-{number}")
                     reject_skill_write(plugin, ids, shape(rejected))
                     read_skill_file(plugin, ids, "demo")
                     read_skill_file(plugin, ids, "demo", support)
@@ -672,8 +680,6 @@ class PluginContractTest(unittest.TestCase):
                     else:
                         self.assertIsNotNone(result)
                         self.assertEqual(result["action"], "block")
-                with sys.modules["hermes_learn_policy.gate"]._STATE_LOCK:
-                    sys.modules["hermes_learn_policy.gate"]._RECOVERY.clear()
 
     def test_broken_characters_do_not_stop_the_check_or_the_retry_limit(self):
         plugin = load_plugin()
@@ -949,37 +955,90 @@ class PluginContractTest(unittest.TestCase):
         self.assertEqual(blocked["action"], "block")
         self.assertIn("memory(target='user')", blocked["message"])
 
-    def test_state_pressure_never_evicts_an_active_rejected_review(self):
+    def test_newest_of_257_sessions_can_still_learn_and_keeps_its_retry_rule(self):
+        for origin, pre_llm_call in (
+            ("assistant_tool", True),
+            ("background_review", True),
+            ("background_review", False),
+        ):
+            with (
+                self.subTest(earlier_turns=origin, pre_llm_call=pre_llm_call),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                plugin = load_plugin()
+                rejected = {"operations": [patch_operation("demo", old_string="missing")]}
+                for index in range(256):
+                    earlier = ReviewHost(
+                        plugin,
+                        Path(tmp),
+                        session_id=f"session-{index}",
+                        origin=origin,
+                        pre_llm_call=pre_llm_call,
+                    )
+                    earlier.run_hook(
+                        "post_tool_call",
+                        tool_name="skill_view",
+                        args={"name": "demo"},
+                        result='{"success": true, "name": "demo"}',
+                        status="ok",
+                    )
+                    earlier.run_hook(
+                        "post_tool_call",
+                        tool_name="skill_manage",
+                        args=rejected,
+                        status="error",
+                    )
+
+                newest = ReviewHost(
+                    plugin,
+                    Path(tmp),
+                    session_id="session-newest",
+                    pre_llm_call=pre_llm_call,
+                )
+                skill = newest.skill_file("demo")
+                skill.parent.mkdir(parents=True)
+                skill.write_text("old text", encoding="utf-8")
+                right = {"operations": [patch_operation("demo", "new text", "old text")]}
+                self.assertEqual(newest.call("skill_view", {"name": "demo"}), "ok")
+                self.assertEqual(newest.call("skill_manage", rejected), "error")
+                self.assertEqual(newest.call("skill_manage", right), "blocked")
+                self.assertEqual(newest.call("skill_view", {"name": "demo"}), "ok")
+                self.assertEqual(newest.call("skill_manage", right), "ok")
+                self.assertEqual(newest.call("skill_manage", right), "blocked")
+
+    def test_a_review_that_stays_active_keeps_its_limit_among_many_others(self):
         plugin = load_plugin()
         gate = sys.modules["hermes_learn_policy.gate"]
-        original = {"session_id": "session-original", "turn_id": "turn-original"}
-        args = {"action": "patch", "name": "demo", "old_string": "a", "new_string": "b"}
-        with patch.object(gate, "current_write_origin", return_value="background_review"):
-            plugin.pre_llm_call(platform="telegram", **original)
-            plugin.post_tool_call(
-                tool_name="skill_manage", args=args, status="error", **original
-            )
-            for index in range(gate._STATE_LIMIT + 1):
-                ids = {
-                    "session_id": f"session-pressure-{index}",
-                    "turn_id": f"turn-pressure-{index}",
-                }
-                plugin.pre_llm_call(platform="telegram", **ids)
-                plugin.post_tool_call(
-                    tool_name="skill_manage", args=args, status="error", **ids
-                )
-            blocked = plugin.pre_tool_call("skill_manage", args, **original)
+        args = {"operations": [patch_operation("demo")]}
+        active = start_review(plugin, "turn-active")
+        idle = start_review(plugin, "turn-idle")
+        for ids in (active, idle):
+            reject_skill_write(plugin, ids, args)
+        for index in range(gate._STATE_LIMIT * 2):
+            reject_skill_write(plugin, start_review(plugin, f"turn-{index}"), args)
+            if index % 100 == 0:
+                plugin.pre_tool_call("skills_list", {}, **active)
+
+        blocked = plugin.pre_tool_call("skill_manage", args, **active)
         self.assertEqual(blocked["action"], "block")
-        self.assertIn("fresh turn", blocked["message"])
+        self.assertIn("rejected skill file", blocked["message"])
+        self.assertNotIn((idle["session_id"], idle["turn_id"]), gate._TURNS)
+
+    def test_a_new_user_turn_does_not_reset_a_running_review(self):
+        plugin = load_plugin()
+        args = {"operations": [patch_operation("demo")]}
+        review = start_review(plugin, "turn-review")
+        reject_skill_write(plugin, review, args)
+        user = {"session_id": review["session_id"], "turn_id": "turn-user"}
+        plugin.pre_llm_call(platform="telegram", **user)
+        self.assertEqual(
+            plugin.pre_tool_call("skill_manage", args, **review)["action"], "block"
+        )
+        self.assertIsNone(plugin.pre_tool_call("skill_manage", args, **user))
 
     def test_retry_state_is_bounded_and_never_retains_argument_content(self):
         plugin = load_plugin()
         gate = sys.modules["hermes_learn_policy.gate"]
-        with gate._STATE_LOCK:
-            gate._RECOVERY.clear()
-            gate._READ_RECEIPTS.clear()
-            gate._LANES.clear()
-
         sensitive = "do-not-store-this-value"
         for index in range(gate._STATE_LIMIT + 20):
             ids = {"session_id": f"session-{index}", "turn_id": f"turn-{index}"}
@@ -1009,11 +1068,14 @@ class PluginContractTest(unittest.TestCase):
                 **ids,
             )
 
+        for index in range(gate._STATE_LIMIT + 20):
+            read_skill_file(plugin, ids, sensitive, f"references/{index}.md")
+
         with gate._STATE_LOCK:
-            self.assertLessEqual(len(gate._RECOVERY), gate._STATE_LIMIT)
-            self.assertLessEqual(len(gate._READ_RECEIPTS), gate._STATE_LIMIT)
-            self.assertLessEqual(len(gate._LANES), gate._STATE_LIMIT)
-            state_repr = repr((gate._RECOVERY, gate._READ_RECEIPTS, gate._LANES))
+            self.assertEqual(len(gate._TURNS), gate._STATE_LIMIT)
+            last = gate._TURNS[(ids["session_id"], ids["turn_id"])]
+            self.assertEqual(len(last["reads"]), gate._STATE_LIMIT)
+            state_repr = repr(gate._TURNS)
         self.assertNotIn(sensitive, state_repr)
 
     def test_preserves_every_native_skill_manage_capability(self):
