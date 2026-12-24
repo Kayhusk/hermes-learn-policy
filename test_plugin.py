@@ -1,10 +1,13 @@
 import concurrent.futures
+import contextvars
 import importlib.util
 import inspect
 import json
 import os
+import re
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -12,6 +15,76 @@ from unittest.mock import patch
 import yaml
 
 ROOT = Path(__file__).parent
+REAL_HERMES = importlib.util.find_spec("hermes_constants") is not None
+
+
+def stand_in(name, **attributes):
+    module = types.ModuleType(name)
+    vars(module).update(attributes)
+    return module
+
+
+def stand_in_mutation_targets(tool_name, args):
+    if tool_name == "patch" and args.get("mode") == "patch":
+        return [
+            line.split(": ", 1)[1].strip()
+            for line in args["patch"].splitlines()
+            if re.match(r"\*\*\* (?:Update|Add|Delete) File: ", line)
+        ]
+    return [args["path"]] if args.get("path") else []
+
+
+def install_hermes_stand_ins():
+    """Provide the few Hermes names the tests use when Hermes is not installed.
+
+    CI installs a released Hermes, so there the same tests run against the real modules.
+    """
+    home_override = contextvars.ContextVar("home_override", default=None)
+    session_cwds = {}
+
+    def get_hermes_home():
+        return Path(
+            home_override.get()
+            or os.environ.get("HERMES_HOME")
+            or Path.home() / ".hermes"
+        )
+
+    def resolve_path_for_task(path, task_id="default"):
+        base = session_cwds.get(task_id, os.getcwd())
+        return (Path(base) / Path(path).expanduser()).resolve()
+
+    for module in (
+        stand_in("agent", __path__=[]),
+        stand_in("tools", __path__=[]),
+        stand_in(
+            "hermes_constants",
+            get_hermes_home=get_hermes_home,
+            set_hermes_home_override=home_override.set,
+            reset_hermes_home_override=home_override.reset,
+        ),
+        stand_in(
+            "agent.tool_dispatch_helpers",
+            _extract_file_mutation_targets=stand_in_mutation_targets,
+        ),
+        stand_in("tools.file_tools", _resolve_path_for_task=resolve_path_for_task),
+        stand_in(
+            "tools.skill_provenance", get_current_write_origin=lambda: "foreground"
+        ),
+        stand_in(
+            "tools.skill_manager_guards",
+            mark_background_review_skill_read=lambda path: None,
+        ),
+        stand_in(
+            "tools.terminal_tool",
+            record_session_cwd=session_cwds.__setitem__,
+            clear_session_cwd=lambda task_id: session_cwds.pop(task_id, None),
+        ),
+    ):
+        sys.modules[module.__name__] = module
+
+
+if not REAL_HERMES:
+    install_hermes_stand_ins()
 
 
 def load_plugin():
@@ -331,6 +404,7 @@ class PluginContractTest(unittest.TestCase):
             self.assertIsNone(plugin.pre_tool_call("skill_manage", args, **ids))
         self.assertEqual(marked, [Path(skill_dir) / "SKILL.md"])
 
+    @unittest.skipUnless(REAL_HERMES, "needs an installed Hermes")
     def test_bridge_replays_receipt_into_native_background_context(self):
         plugin = load_plugin()
         from tools.skill_manager_guards import (
@@ -373,6 +447,7 @@ class PluginContractTest(unittest.TestCase):
                 _reset_background_review_read_marks()
                 reset_current_write_origin(token)
 
+    @unittest.skipUnless(REAL_HERMES, "needs an installed Hermes")
     def test_bridge_allows_real_native_background_patch_after_worker_mark_loss(self):
         plugin = load_plugin()
         from tools.skill_manager_guards import _reset_background_review_read_marks
